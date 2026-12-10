@@ -2,6 +2,8 @@
 
 Does a protein language model learn more about structure when it has to predict structure from its very first update? Train two 114M-parameter encoders from the same random initialization. Both see the same amino-acid sequences and predict the same masked residues. The joint model also predicts the withheld Foldseek 3Di state at those positions and a Cα distance for every confident residue pair in each available structure. At inference, both models take an amino-acid sequence alone.
 
+**What is the joint model optimizing?** Each update takes the arithmetic mean of four losses. Masked amino-acid prediction, masked 3Di prediction, distance error over all confident residue pairs, and distance error over confident pairs at sequence separation ≥24 each receive a coefficient of ¼. The two distance terms use the same predicted map. Sequence neighbours contribute to the global term and long-range pairs contribute to both. The sequence-only control uses masked-AA loss alone.
+
 **Why defer multiple sequence alignments (MSAs)?** The original proposal also trains on evolutionary profiles. Computing a position-specific scoring matrix (PSSM) from a finished alignment is relatively cheap. Searching for homologues and building alignments for millions of proteins is the expensive preparation step. This pilot uses published 3Di tokens and AlphaFold coordinates, so a CPU workstation can prepare the supervision without running a structure predictor or an MSA search. With the full allocation, we can add MSA-derived profiles and coevolution targets and measure what they contribute beyond structure. [Original scaling measurements](https://github.com/MichelNivard/RichPLMpipeline/blob/be678fea486fa28c26cde72cd852457c2c1bb6fb/docs/SCALING.md)
 
 **What counts as equal training?** The recipe below gives each arm one complete pass over the same training split. Every retained protein appears exactly once per arm, with the same crop, batch order and amino-acid mask. Slurm time limits govern checkpointing. The two jobs may use different GPU-hours. The allocation is 1,000 H100-hours, with ceilings of 400 per training arm and 200 shared across calibration, evaluation and recovery. [Experiment design, alternative datasets and original repo review](EXPERIMENT.md)
@@ -39,7 +41,7 @@ for split, counts in pack["splits"].items():
 PY
 ```
 
-**Proteins and pairs are separate choices.** The default distance loss uses every distinct pair of confident residues within each retained crop, including sequence neighbours. A fully confident 220-residue crop contributes 24,090 pairs. We store three coordinates per residue and compute the distances when a batch is used. The optional `--keep-train 0.2` samples 20% of source training **structures** during preparation. The optional `--distance-mode sampled` in the trainer samples **pairs** within crops. Both defaults use all eligible data.
+**Proteins and pairs are separate choices.** The default global loss uses every distinct pair of confident residues within each retained crop. A fully confident 220-residue crop contributes 24,090 pairs to the global term and 19,306 of those pairs to the long-range term. Each distance term averages within each eligible protein, then across eligible proteins. A term with no eligible pairs in a batch contributes zero. We store three coordinates per residue and compute the distances when a batch is used. The optional `--keep-train 0.2` samples 20% of source training **structures** during preparation. The optional `--distance-mode sampled` in the trainer samples **pairs** within crops. Both defaults use all eligible data.
 
 Rerun the same preparation command after an interruption. It reuses the downloaded archive and finished token pack, and resumes the coordinate scan at its last saved offset. If you already built the older 20% dataset, use the same `work` directory. The new full-coverage geometry gets its own directory. Keep the local `identity.sqlite` for coordinate joins.
 
@@ -64,7 +66,7 @@ source .venv/bin/activate
 python -m pip install -r requirements-train.txt
 ```
 
-For an optional offline CPU check, install both requirements files into one environment and run `python smoke.py`. It tests two complete passes, distance values and gradients, checkpoint/resume and evaluation.
+For an optional offline CPU check, install both requirements files into one environment and run `python smoke.py`. It tests two complete passes, both distance losses and their gradients, equal component weights, checkpoint/resume and evaluation.
 
 ## 4. Calibrate on the actual H100s
 
@@ -74,7 +76,7 @@ Run from the server project directory. Set the account to your allocation and ch
 account=YOUR_SLURM_ACCOUNT
 pack=work/pack-5000000
 geo=work/geometry-5000000-1-v2
-runs=runs/5m-full-one-pass
+runs=runs/5m-four-losses-one-pass
 export PADDED_TOKENS=8192 DISTANCE_MODE=full TRAIN_PASSES=1
 bash submit.sh calibrate "$account" "$pack" "$geo" "$runs"
 squeue -u "$USER"
@@ -106,7 +108,7 @@ python train.py "$pack" "$runs/train/mlm" --arm mlm --geometry "$geo" --tokens "
 python train.py "$pack" "$runs/train/joint" --arm joint --geometry "$geo" --tokens "$tokens" --distance-mode full
 ```
 
-Use a fresh run directory for a new experiment. The launcher defaults to one whole pass. For earlier budget-sized experiments, set `TRAIN_PASSES=auto` to select the original planner, which uses the slower measured rate to choose a common residue target and can end partway through a pass.
+Use a fresh run directory for this four-loss experiment. An older checkpoint resumes with its original objective. The joint training log records all four losses, their mean and eligible pair counts. The launcher defaults to one whole pass. For earlier budget-sized experiments, set `TRAIN_PASSES=auto` to select the original planner, which uses the slower measured rate to choose a common residue target and can end partway through a pass.
 
 ## 6. Compare validation, then test
 

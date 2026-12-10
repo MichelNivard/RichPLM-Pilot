@@ -16,7 +16,7 @@ import pyarrow.parquet as pq
 import torch
 from geometry import AA3
 from evaluate import Probe
-from objectives import full_distance
+from objectives import LONG_RANGE, LOSS_VERSION, full_errors, protein_mean
 from pack import PROST
 
 HERE = Path(__file__).resolve().parent
@@ -62,19 +62,24 @@ def fixture(root):
 def check_distances():
     torch.manual_seed(19)
     probe = Probe(8)
-    h = torch.randn(4, 7, 8, requires_grad=True)
+    h = torch.randn(5, 32, 8, requires_grad=True)
     with torch.no_grad():
         probe.distance_relpos_bias.weight.normal_()
-    xyz = torch.randn(4, 7, 3) * 40
-    valid = torch.ones(4, 7, dtype=torch.bool)
-    valid[0, 5:] = False
+    xyz = torch.randn(5, 32, 3) * 40
+    valid = torch.zeros(5, 32, dtype=torch.bool)
+    valid[0, [0, 1, 2, 23, 24, 25]] = True
     xyz[0, 2, 0] = torch.nan
-    xyz[2] = torch.nan
-    valid[3, 1:] = False
-    actual, count = full_distance(probe, h, xyz, valid)
-    reference = []
-    for row in (0, 1):
-        losses = []
+    valid[1, [0, 1, 2, 4, 5, 7]] = True
+    valid[2, [0, 1, 24]] = True
+    valid[3] = True
+    xyz[3] = torch.nan
+    valid[4, 0] = True
+    errors, keep, separation = full_errors(probe, h, xyz, valid)
+    global_mean, global_count = protein_mean(errors, keep)
+    long_mean, long_count = protein_mean(errors, keep & (separation >= LONG_RANGE))
+    expected_global, expected_long = [], []
+    for row in (0, 1, 2):
+        all_pairs, long_pairs = [], []
         confident = torch.where(valid[row] & xyz[row].isfinite().all(-1))[0].tolist()
         for i, j in itertools.combinations(confident, 2):
             left, right = probe.distance_left_head, probe.distance_right_head
@@ -82,16 +87,25 @@ def check_distances():
                 2 * math.sqrt(probe.pair_rank)
             ) + probe.distance_relpos_bias.weight[j - i, 0]
             target = torch.log1p(torch.dist(xyz[row, i], xyz[row, j]).clamp_max(64))
-            losses.append((pred - target).square())
-        reference.append(torch.stack(losses).mean())
-    expected = torch.stack(reference).mean()
-    assert count.item() == 6 + 21
-    torch.testing.assert_close(actual, expected)
-    torch.testing.assert_close(
-        torch.autograd.grad(actual, h)[0], torch.autograd.grad(expected, h)[0]
-    )
-    zero, n = full_distance(probe, h[2:], xyz[2:], valid[2:])
-    assert zero.item() == n.item() == 0
+            error = (pred - target).square()
+            all_pairs.append(error)
+            if j - i >= 24:
+                long_pairs.append(error)
+        expected_global.append(torch.stack(all_pairs).mean())
+        if long_pairs:
+            expected_long.append(torch.stack(long_pairs).mean())
+    assert (global_count.item(), long_count.item()) == (28, 4)
+    for actual, expected in ((global_mean, expected_global), (long_mean, expected_long)):
+        reference = torch.stack(expected).mean()
+        torch.testing.assert_close(actual, reference)
+        torch.testing.assert_close(
+            torch.autograd.grad(actual, h, retain_graph=True)[0],
+            torch.autograd.grad(reference, h, retain_graph=True)[0],
+        )
+    errors, use, separation = full_errors(probe, h[3:], xyz[3:], valid[3:])
+    for mask in (use, use & (separation >= LONG_RANGE)):
+        loss, count = protein_mean(errors, mask)
+        assert count.item() == loss.item() == 0
 
 
 def main():
@@ -177,6 +191,12 @@ def main():
         assert base["position"] == resumed["position"] == whole["position"]
         assert resumed["position"][1] == tokens and resumed["position"][4] == 2 * train["rows"]
         assert resumed["signature"]["distance_mode"] == "full"
+        assert resumed["signature"]["loss_version"] == LOSS_VERSION
+        for line in (root / "joint/steps.jsonl").read_text().splitlines():
+            entry = json.loads(line)
+            expected = sum(entry[k] for k in ("mlm", "3di", "distance_global", "distance_long")) / 4
+            assert math.isclose(entry["total_loss"], expected, rel_tol=1e-6)
+            assert 0 < entry["eligible_long_pairs"] < entry["eligible_pairs"]
         for key, v in resumed["model_state_dict"].items():
             torch.testing.assert_close(v, whole["model_state_dict"][key], rtol=0, atol=0)
         run("compare", "eval-mlm", "eval-joint")

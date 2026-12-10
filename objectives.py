@@ -5,6 +5,9 @@ import math
 import torch
 import torch.nn.functional as F
 
+LONG_RANGE = 24
+LOSS_VERSION = 2
+
 
 def corrupt(aa, valid, generator):
     selected = (torch.rand(aa.shape, generator=generator, device=aa.device) < 0.15) & valid
@@ -35,8 +38,18 @@ def pair_indices(length, count, generator):
     )
 
 
-def sampled_distance(model, hidden, xyz, valid, count, generator):
-    i, j = pair_indices(valid.sum(1), count, generator)
+def sampled_errors(model, hidden, xyz, valid, count, generator, *, legacy=False):
+    length = valid.sum(1)
+    if legacy:
+        i, j = pair_indices(length, count, generator)
+    else:
+        # Draw two distinct positions uniformly, then sort to count unordered pairs.
+        n = length[:, None]
+        shape = (len(n), count)
+        a = (torch.rand(shape, device=n.device, generator=generator) * n).long()
+        b = (torch.rand(shape, device=n.device, generator=generator) * (n - 1)).long()
+        b = torch.minimum(b + (b >= a), n - 1)
+        i, j = torch.minimum(a, b), torch.maximum(a, b)
     row = torch.arange(len(i), device=i.device)[:, None]
     left, right = model.distance_left_head(hidden), model.distance_right_head(hidden)
     scores = (left[row, i] * right[row, j]).sum(-1) + (left[row, j] * right[row, i]).sum(-1)
@@ -45,11 +58,16 @@ def sampled_distance(model, hidden, xyz, valid, count, generator):
         + model.distance_relpos_bias(j - i).squeeze(-1).float()
     )
     ci, cj = xyz[row, i].float(), xyz[row, j].float()
-    use = torch.isfinite(ci).all(-1) & torch.isfinite(cj).all(-1)
+    use = (j > i) & torch.isfinite(ci).all(-1) & torch.isfinite(cj).all(-1)
     target = torch.log1p(
         torch.linalg.vector_norm(torch.nan_to_num(ci) - torch.nan_to_num(cj), dim=-1).clamp(max=64)
     )
-    return ((scores - target).square() * use).sum() / use.sum().clamp_min(1), use.sum()
+    return (scores - target).square(), use, j - i
+
+
+def sampled_distance(model, hidden, xyz, valid, count, generator):
+    errors, use, _ = sampled_errors(model, hidden, xyz, valid, count, generator, legacy=True)
+    return (errors * use).sum() / use.sum().clamp_min(1), use.sum()
 
 
 def distance_scores(model, hidden, separation):
@@ -60,11 +78,11 @@ def distance_scores(model, hidden, separation):
     return symmetric + model.distance_relpos_bias(separation).squeeze(-1).float()
 
 
-def full_distance(model, hidden, xyz, valid):
+def full_errors(model, hidden, xyz, valid):
     confident = valid & torch.isfinite(xyz).all(-1)
     rows = torch.where(confident.sum(1) >= 2)[0]
     if rows.numel() == 0:
-        return hidden.new_zeros((), dtype=torch.float32), rows.new_zeros(())
+        return hidden.new_empty((0, 0), dtype=torch.float32), valid[:0, :0], rows
     confident = confident[rows]
     coords = torch.where(confident[..., None], xyz[rows].float(), 0.0)
     pos = torch.arange(coords.shape[1], device=coords.device)
@@ -73,12 +91,25 @@ def full_distance(model, hidden, xyz, valid):
     with torch.autocast(coords.device.type, enabled=False):
         target = torch.cdist(coords, coords).clamp_max_(64).log1p_()
     use = (pos[:, None] < pos) & confident[:, :, None] & confident[:, None, :]
-    counts = use.sum((1, 2))
-    sums = (scores - target).square().masked_fill(~use, 0).sum((1, 2))
-    return (sums / counts).mean(), counts.sum()
+    return (scores - target).square(), use, separation
 
 
-def step_loss(model, batch, arm, seed, step, pairs, distance_mode="full"):
+def protein_mean(errors, eligible):
+    # Each crop with one or more eligible pairs contributes one mean to the term.
+    dims = tuple(range(1, errors.ndim))
+    counts = eligible.sum(dims)
+    means = errors.masked_fill(~eligible, 0).sum(dims) / counts.clamp_min(1)
+    return means.sum() / (counts > 0).sum().clamp_min(1), counts.sum()
+
+
+def full_distance(model, hidden, xyz, valid):
+    errors, use, _ = full_errors(model, hidden, xyz, valid)
+    return protein_mean(errors, use)
+
+
+def step_loss(
+    model, batch, arm, seed, step, pairs, distance_mode="full", loss_version=LOSS_VERSION
+):
     aa, valid, ss, xyz = batch
     gen = torch.Generator(device=aa.device).manual_seed(seed + step)
     inputs, selected = corrupt(aa, valid, gen)
@@ -93,17 +124,31 @@ def step_loss(model, batch, arm, seed, step, pairs, distance_mode="full"):
     def masked_ce(logits, labels):
         return F.cross_entropy(logits.float().transpose(1, 2), labels.masked_fill(~selected, -100))
 
-    loss = masked_ce(output["aa_logits"], aa)
-    parts = {"mlm": loss.detach()}
+    losses = {"mlm": masked_ce(output["aa_logits"], aa)}
+    counts = {}
     if structural:
-        tokens = masked_ce(output["three_di_logits"][..., :20], ss)
-        parts["3di"] = tokens.detach()
-        loss = loss + 0.5 * tokens
+        losses["3di"] = masked_ce(output["three_di_logits"][..., :20], ss)
     if arm == "joint":
-        if distance_mode == "full":
-            distance, labels = full_distance(model, output["hidden"], xyz, valid)
+        h = output["hidden"]
+        if loss_version == 1:
+            if distance_mode == "full":
+                losses["distance"], counts["eligible_pairs"] = full_distance(model, h, xyz, valid)
+            else:
+                losses["distance"], counts["eligible_pairs"] = sampled_distance(
+                    model, h, xyz, valid, pairs, gen
+                )
         else:
-            distance, labels = sampled_distance(model, output["hidden"], xyz, valid, pairs, gen)
-        parts.update(distance=distance.detach(), eligible_pairs=labels.detach())
-        loss = loss + 0.25 * distance
-    return loss, parts
+            if distance_mode == "full":
+                errors, use, separation = full_errors(model, h, xyz, valid)
+            else:
+                errors, use, separation = sampled_errors(model, h, xyz, valid, pairs, gen)
+            losses["distance_global"], counts["eligible_pairs"] = protein_mean(errors, use)
+            losses["distance_long"], counts["eligible_long_pairs"] = protein_mean(
+                errors, use & (separation >= LONG_RANGE)
+            )
+    if loss_version == 1:
+        loss = losses["mlm"] + 0.5 * losses.get("3di", 0) + 0.25 * losses.get("distance", 0)
+    else:
+        loss = sum(losses.values()) / len(losses)
+    parts = {name: value.detach() for name, value in losses.items()}
+    return loss, {**parts, **counts, "total_loss": loss.detach()}

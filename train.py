@@ -11,7 +11,7 @@ import torch
 from batches import Corpus
 from fetch import sha256
 from model import Preset, ProteinTransformer
-from objectives import step_loss
+from objectives import LOSS_VERSION, step_loss
 
 
 def atomic_save(payload, path):
@@ -69,6 +69,7 @@ def main():
         raise ValueError("no coordinate coverage; inspect the join before training")
     signature = dict(
         arm=args.arm,
+        loss_version=LOSS_VERSION,
         preset=preset.to_dict(),
         seed=args.seed,
         batch=args.padded_tokens,
@@ -83,6 +84,10 @@ def main():
     step = tokens = epoch = cursor = proteins = 0
     if latest.exists():
         ck = torch.load(latest, map_location="cpu", weights_only=False)
+        # A resumed run must keep the objective used for its preceding updates.
+        signature["loss_version"] = ck["signature"].setdefault("loss_version", 1)
+        if signature["loss_version"] not in (1, LOSS_VERSION):
+            raise ValueError("unrecognized checkpoint loss version")
         if args.arm == "joint":
             previous_mode = ck["signature"].get("distance_mode", "sampled")
             ck["signature"]["distance_mode"] = previous_mode
@@ -143,7 +148,14 @@ def main():
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_cuda):
                 loss, parts = step_loss(
-                    model, batch, args.arm, args.seed, step, args.pairs, distance_mode
+                    model,
+                    batch,
+                    args.arm,
+                    args.seed,
+                    step,
+                    args.pairs,
+                    distance_mode,
+                    loss_version=signature["loss_version"],
                 )
             if step == 0 and args.arm == "joint" and parts["eligible_pairs"].item() == 0:
                 raise ValueError(

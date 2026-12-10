@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 from batches import Corpus
 from model import load_checkpoint_model
-from objectives import corrupt, distance_scores, full_distance
+from objectives import LONG_RANGE, corrupt, distance_scores, full_distance
 from torch import nn
 
 
@@ -69,7 +69,9 @@ def score(model, probe, data, seed, device):
             pred = distance_scores(probe, hidden[:, :length], sep)[0]
             coord = xyz[0, :length].float()
             ok = torch.isfinite(coord).all(1)
-            i, j = torch.where(torch.triu((sep >= 24) & ok[:, None] & ok[None, :], diagonal=1))
+            i, j = torch.where(
+                torch.triu((sep >= LONG_RANGE) & ok[:, None] & ok[None, :], diagonal=1)
+            )
             k = min(length // 5, len(i))
             if k:
                 selected_pairs = pred[i, j].topk(k, largest=False).indices
@@ -129,6 +131,7 @@ def main():
             key: ck["signature"][key] for key in ("seed", "batch", "tokens", "pack", "geo")
         },
         arm=ck["signature"]["arm"],
+        training_loss_version=ck["signature"].get("loss_version", 1),
         checkpoint_sha256=sha256(a.checkpoint),
     )
     (a.out / "summary.json").write_text(json.dumps(summary, indent=2))
