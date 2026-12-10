@@ -1,0 +1,173 @@
+"""Train one matched arm on one H100. Resume at an exact minibatch boundary."""
+
+import argparse
+import json
+import math
+import os
+import time
+from pathlib import Path
+
+import torch
+from batches import Corpus
+from fetch import sha256
+from model import Preset, ProteinTransformer
+from objectives import step_loss
+
+
+def atomic_save(payload, path):
+    tmp = path.with_suffix(".part")
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pack", type=Path)
+    parser.add_argument("run", type=Path)
+    parser.add_argument("--arm", choices=("mlm", "3di", "joint"), required=True)
+    parser.add_argument("--geometry", type=Path)
+    parser.add_argument(
+        "--tokens",
+        type=int,
+        required=True,
+        help="common total non-padding residue presentations",
+    )
+    parser.add_argument("--padded-tokens", type=int, default=8192)
+    parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--pairs", type=int, default=256)
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--tiny", action="store_true", help="integration fixture architecture")
+    parser.add_argument("--save-every", type=int, default=500)
+    parser.add_argument("--log-every", type=int, default=50)
+    parser.add_argument(
+        "--minutes",
+        type=float,
+        default=0,
+        help="wallclock per invocation, save then exit",
+    )
+    parser.add_argument("--chunk-steps", type=int, default=0)
+    args = parser.parse_args()
+    if args.arm == "joint" and not args.geometry:
+        parser.error("joint requires a completed geometry pack")
+    if min(args.tokens, args.padded_tokens, args.pairs, args.save_every, args.log_every) < 1:
+        parser.error("budgets and intervals must be positive")
+    started = time.monotonic()
+    device = torch.device(args.device)
+    use_cuda = device.type == "cuda"
+    torch.manual_seed(args.seed)
+    torch.set_float32_matmul_precision("high")
+    preset = Preset(32, 2, 4, 128, 8) if args.tiny else Preset()
+    model = ProteinTransformer(preset).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=0.01, fused=use_cuda)
+    data = Corpus(args.pack, "train", args.geometry)
+    if args.arm == "joint" and not (data.ptr >= 0).any():
+        raise ValueError("no coordinate coverage; inspect the join before training")
+    signature = dict(
+        arm=args.arm,
+        preset=preset.to_dict(),
+        seed=args.seed,
+        batch=args.padded_tokens,
+        pairs=args.pairs,
+        tokens=args.tokens,
+        pack=sha256(args.pack / "manifest.json"),
+        geo=sha256(args.geometry / "manifest.json") if args.geometry else None,
+    )
+    args.run.mkdir(parents=True, exist_ok=True)
+    latest = args.run / "latest.pt"
+    step = tokens = epoch = cursor = proteins = 0
+    if latest.exists():
+        ck = torch.load(latest, map_location="cpu", weights_only=False)
+        if ck["signature"] != signature:
+            raise ValueError("resume configuration or data changed")
+        model.load_state_dict(ck["model_state_dict"])
+        optimizer.load_state_dict(ck["optimizer"])
+        torch.set_rng_state(ck["rng"])
+        if use_cuda:
+            torch.cuda.set_rng_state(ck["cuda_rng"], device)
+        step, tokens, epoch, cursor, proteins = ck["position"]
+        del ck
+
+    def save():
+        base = dict(
+            model_state_dict=model.state_dict(),
+            architecture=preset.to_dict(),
+            step=step,
+            position=(step, tokens, epoch, cursor, proteins),
+            signature=signature,
+        )
+        atomic_save(
+            dict(
+                **base,
+                optimizer=optimizer.state_dict(),
+                rng=torch.get_rng_state(),
+                cuda_rng=torch.cuda.get_rng_state(device) if use_cuda else None,
+            ),
+            latest,
+        )
+        if tokens >= args.tokens:
+            atomic_save(base, args.run / "final.pt")
+
+    if tokens >= args.tokens:
+        if not (args.run / "final.pt").exists():
+            save()
+        return
+    initial_step = step
+    mark, previous_tokens = time.monotonic(), tokens
+    while tokens < args.tokens:
+        for index, rows in enumerate(data.batches(args.seed, epoch, args.padded_tokens)):
+            if index < cursor:
+                continue
+            batch = data.get(rows, args.arm != "mlm", args.arm == "joint", device)
+            n = int(data.length[rows].sum())
+            # Same warmup and cosine decay at the same biological token count in both arms.
+            progress = min(1.0, (tokens + n) / args.tokens)
+            ratio = (
+                progress / 0.03
+                if progress < 0.03
+                else 0.1 + 0.9 * (1 + math.cos(math.pi * (progress - 0.03) / 0.97)) / 2
+            )
+            optimizer.param_groups[0]["lr"] = 3e-4 * ratio
+            optimizer.zero_grad(set_to_none=True)
+            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_cuda):
+                loss, parts = step_loss(model, batch, args.arm, args.seed, step, args.pairs)
+            if step == 0 and args.arm == "joint" and parts["eligible_pairs"].item() == 0:
+                raise ValueError(
+                    "first update has no geometry labels; increase coverage or batch size"
+                )
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+            optimizer.step()
+            step, tokens, proteins, cursor = (
+                step + 1,
+                tokens + n,
+                proteins + len(rows),
+                index + 1,
+            )
+            if step % args.log_every == 0 or step == 1:
+                if use_cuda:
+                    torch.cuda.synchronize(device)
+                now = time.monotonic()
+                row = dict(
+                    step=step,
+                    tokens=tokens,
+                    proteins=proteins,
+                    tokens_s=(tokens - previous_tokens) / (now - mark),
+                    peak_GiB=torch.cuda.max_memory_allocated(device) / 2**30 if use_cuda else 0,
+                    **{key: float(val) for key, val in parts.items()},
+                )
+                print(json.dumps(row), flush=True)
+                with (args.run / "steps.jsonl").open("a") as out:
+                    out.write(json.dumps(row) + "\n")
+                mark, previous_tokens = now, tokens
+            end_chunk = (args.minutes > 0 and time.monotonic() - started >= 60 * args.minutes) or (
+                args.chunk_steps > 0 and step - initial_step >= args.chunk_steps
+            )
+            if step % args.save_every == 0 or end_chunk or tokens >= args.tokens:
+                save()
+            if end_chunk or tokens >= args.tokens:
+                return
+        epoch, cursor = epoch + 1, 0
+
+
+if __name__ == "__main__":
+    main()

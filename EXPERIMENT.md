@@ -1,0 +1,92 @@
+# A two-arm test of native structural supervision
+
+**Question.** At the same AA training exposure, does teaching a sequence encoder local structural states and long-range geometry improve the geometry recoverable from a single sequence? The baseline is a conventional masked protein language model trained from scratch. Both encoders start with the same weights and train on the same ordered sequences, crops, AA masks and token-indexed learning-rate schedule. Both carry the same heads. Each active loss updates the shared encoder from the first optimizer step.
+
+## What changes between the two runs
+
+| Component | Sequence MLM | Joint model |
+|---|---|---|
+| Input, including inference | AA IDs and padding mask | Identical |
+| Masked-AA loss | 15% selected, 80/10/10 mask/random/keep | Identical |
+| Withheld 3Di target | — | Same selected positions, cross-entropy over 20 states |
+| Pair geometry | — | Symmetric rank-128 prediction of sampled Cα log-distances |
+| Encoder | 16 pre-norm layers, width 768, 12 heads, FFN 3,072, 512-position maximum | Identical |
+| Default weighting | AA × 1 | AA × 1, 3Di × 0.5, distance × 0.25, each averaged over its eligible labels |
+
+3Di describes the tertiary environment of one residue. Two residues with similar local states can still be far apart. The pair objective asks where sequence-distant residues sit relative to one another. We never feed a ground-truth 3Di token into the encoder, even at unmasked residues. This avoids revealing a masked amino acid through an aligned structural input. A single forward pass on corrupted AA inputs serves all objectives.
+
+The coordinate representation is three centered float16 values per residue. Pair distances follow directly from the coordinates. For each structured chain draw up to 256 pair proposals per visit, half at sequence separation 6–23, half at 24 or more. Filter pairs with either endpoint below pLDDT 70. Predict log(1 + min(distance in Å, 64)) with squared error. The symmetric score averages both endpoint orderings and includes a learned separation bias. Evaluate contacts using Cα distance <8 Å. Dense distances are only needed for ranking pairs in individual held-out proteins. Training has ordinary Transformer attention costs but no dense pair-target tensors, eigenvalue decomposition, FFT compression or online structure teacher. Structural states inherit the published dataset's quality filters. Residue-level pLDDT filtering applies to the pair loss. Local confidence alone cannot resolve uncertain inter-domain orientation.
+
+## Which source to use
+
+| Source | Available supervision | Role in this experiment |
+|---|---|---|
+| ProstT5 paired release | 17,070,828 train rows, 474 validation and 474 test. AA and observed Foldseek 3Di token IDs aligned by position. Upstream sequence and structure clustering, with whole clusters assigned to splits. | Primary sample. The release fits both candidate ceilings. The two Parquet tracks lack accessions and coordinates. |
+| Matching ProstT5 Foldcomp deposit | 63.8 GB compressed archive covering train, validation and test structures | Primary geometry source. A bounded local scan and full-sequence hash join replace millions of API calls. |
+| SaProt AF2_UniRef50 | Roughly 40M training proteins in the authors' description. Structure-aware vocabulary derived from AlphaFold structures | Alternative if UniProt identifiers or different coverage matter. Separate the alternating AA/structure fields, handle masked states and supply coordinates for pairs. The minimum design already fits in ProstT5. |
+| Foldseek AFDB50 | Prebuilt structural database. Archive listing gives about 114 GiB compressed | Attractive if it is already staged. AA, 3Di and Cα records can share a numeric key. Verify encoding, release, split membership and confidence availability before switching. |
+| AFDB-1.6M / AFDB-24M | 1.68M representatives or ~24M structures, with structural cluster IDs and mmCIF. The larger mirror estimates ~1.2 TB | Useful for a new coordinate-rich cohort or independent holdout. More download and token extraction work. |
+| TEDBench AFDB | ~750k aligned backbones with per-residue confidence | Smaller candidate for geometry transfer. Screen overlap with pretraining families before interpreting a transfer result. |
+
+[ProstT5 data and split construction](https://huggingface.co/datasets/Rostlab/ProstT5Dataset) · [ProstT5 paper](https://doi.org/10.1093/nargab/lqae150) · [Foldcomp deposit](https://zenodo.org/records/14361626) · [SaProt](https://github.com/westlake-repl/SaProt) · [Foldseek database sizes](https://opendata.mmseqs.org/foldseek/) · [AFDB-1.6M](https://huggingface.co/datasets/timodonnell/afdb-1.6M) · [AFDB-24M](https://huggingface.co/datasets/timodonnell/afdb-24M) · [TEDBench](https://huggingface.co/datasets/TEDBench/afdb)
+
+## Local preparation and quality control
+
+1. Download Parquet shards from one immutable release and verify the LFS digests. Draw training rows uniformly without replacement, using a fixed seed. Reserve all published holdouts before sampling train. The 5M or 15M cap includes holdouts. Reject noncanonical tracks and short chains, claim each full AA sequence once, and report actual counts. The held-out splits have priority for exact duplicates.
+2. Keep one deterministic contiguous 512-residue crop for longer chains. The full-chain hash is computed first, and the same offset crops all tracks. This limits both compute and the range of structural claims to the retained window. The same protein has the same crop in every arm and every epoch.
+3. For geometry, read native Foldcomp indexes once. Draw candidate training records by stable hash *before* coordinate decoding. Read the AA identity from compressed backbone bytes, query an on-disk index of the selected cohort, and decode only exact full-chain matches within the designated split. Verify identity again after decoding. Discard ambiguous chains and coordinate tracks lacking any confident long-range candidate. Inspect the tallies for unmatched, rejected and matched chains. This route needs NumPy, PyArrow, Foldcomp and SQLite on CPU.
+4. Save variable-length AA and 3Di arrays (2 bytes per retained residue combined) plus offsets. Store only matched Cα tracks (6 extra bytes per structured residue) plus an 8-byte pointer per protein. At mean retained length 220, 5M examples cost about 2.2 GB for both residue tracks and about 1.32 GB for geometry at 20% coverage. At 15M these become 6.6 and 3.96 GB. Add indexes, manifests, the local identity database and scratch for the resumable join. A full dense float32 map at length 220 alone would use ~194 kB per protein.
+5. The public release assigned clusters before splitting. Exact-sequence deduplication adds a second check. For a new external benchmark, screen test proteins and close homologues against the *actual* training cohort, remove overlaps and report coverage. Predicted structure labels share an AlphaFold teacher across these splits.
+
+## Spending 1,000 H100-hours
+
+| Use | Ceiling | Decision |
+|---|---:|---|
+| MLM baseline | 400 h | Same measured token allowance as the joint run |
+| Joint model | 400 h | Identical data and initialization |
+| Calibration and sizing | 20 h | Default jobs request one hour per arm. Use extra only to resolve throughput, I/O or memory issues. |
+| Evaluation | 120 h | Held-out masked AA and shared frozen probes first, external experimental transfer next |
+| Recovery or confirmatory work | 60 h | Cover interruptions or a matched short-seed replication following the primary result |
+| **Total** | **1,000 h** | These are spending ceilings. Surplus can stay unspent. |
+
+At mean retained length 220, one full 5M pass is approximately 1.10B real residues **per arm**. A 15M pass is approximately 3.30B. These estimates include negligible rounding for held-out rows. The planner uses actual training residue counts. With 400 h and 10% headroom the slower arm needs ~849 residues/s for one 5M pass, or ~2,547 residues/s for one 15M pass. Three passes at 5M cost about the same token exposure as one pass at 15M. They test different scientific questions about diversity and repeat exposure.
+
+| Illustrative slower-arm rate | Usable tokens per arm after headroom | Implication |
+|---:|---:|---|
+| 1,000 residues/s | 1.296B | One 5M pass fits, a full 15M pass does not |
+| 2,500 residues/s | 3.240B | Almost three 5M passes or one 15M pass |
+| 5,000 residues/s | 6.480B | Enough for a 15M pass with room for repeat exposure |
+
+**Decision rule.** Begin by preparing 5M and calibrate both arms. If the slower arm clears the threshold for 15M and local preparation is acceptable, choose 15M for a broader one-pass comparison. Rebuild and recalibrate on that final cohort before launching production. At lower rates, keep the 5M cohort. If even one pass exceeds the cap, use a smaller matched cohort or report partial coverage; never label a staged pool as the number trained. Fix the cohort and target before looking at test outcomes. The default planner caps at three passes. Match cumulative token count and report actual GPU-hours separately. A wall-clock-only comparison could give different exposure to the two arms.
+
+## Reading the result
+
+**Primary endpoint:** the paired difference in long-range contact precision at L/5 on the published test representatives. Fit identical low-rank probes on geometry-backed training proteins with frozen embeddings, a common seed, 2,000 updates and identical row order. Score all evaluable upper-triangle pairs at sequence separation ≥24 with both endpoints confident. Rank by predicted distance within each protein; count the fraction of Cα contacts in the top L/5, or all eligible pairs when fewer exist. Report the macro mean over scorable proteins and its denominator.
+
+**Secondary endpoints:** held-out masked-AA negative log likelihood, and the fresh 3Di probe’s per-protein accuracy on clean sequence embeddings. The script reports paired bootstrap intervals over held-out representatives. These intervals describe variation across evaluated proteins, conditional on this training seed. The two-arm result estimates the joint contribution of the structural objectives. Separating the 3Di contribution from the pair loss requires the optional matched `--arm 3di` run. It is outside the initial training budget.
+
+**Transfer back to the proposal.** The original 1,780-protein pilot improved held-out PSSM KL from roughly 0.786 to 0.612 with explicit profile supervision. If the archived profiles are available, a low-cost follow-up is to compare both new encoders on common, homology-screened archived profiles with a fresh identical profile probe. A separate experimental structure benchmark can distinguish recovery of AlphaFold labels from transfer to measured geometry. Use reserved evaluation hours for these after the primary readout. A gain in AFDB contact precision alone establishes neither improved human variant-effect prediction nor functional transfer.
+
+## Review of RichPLMpipeline
+
+Reviewed the complete tracked tree on its only remote branch, commit `be678fea486fa28c26cde72cd852457c2c1bb6fb`: 62 tracked files, including all 24 package modules, eight test modules, every tracked configuration, launcher and documentation file, the dependency metadata and the lockfile. The public tree contains code and historical validation descriptions. The proposal supplies the earlier pilot measurements.
+
+| Area inspected | Consequence for the pilot |
+|---|---|
+| Source registry, planning, production workers, targets | Production preflight requires evolution, structure and latent-teacher assets. Workers search UniClust representatives, expand members, align, emit A3Ms, and build PSSM and APC-MI before attaching structure. Zeroing PSSM weights cannot skip this work. |
+| Historical scaling, CLI and example configurations | The repo reports 19.1 wall-hours/M for representative search and 23.9 hours/M for MSA/target packing, versus 4.7 hours/M for the older geometry path. That's ~215 historical wall-hours for 5M or ~645 for 15M on the evolutionary route before geometry. These are configuration-specific elapsed times, not H100-hour charges. The quickstart's referenced `configs/data/*.yaml` files are absent at this commit and match its `data/` ignore rule. |
+| Codecs, shards, manifests, dataset and splits | The mixed-data loader allocates dense MI and distance buffers, even for an MLM comparison. The FFT/block/diagonal/eigen codec represents evolutionary MI. Centered Cα tracks give a cheaper way to supervise geometric distances. |
+| Foldseek, structure teacher and coordinate parsing | The existing worker uses structure record indexes and the private teacher vocabulary, then takes a minimum common length. The pilot fixes the published token mapping and joins complete AA identity before cropping. |
+| Model, losses, trainer and resume | Keep the 100M preset's encoder dimensions, learned positions and symmetric low-rank distance head. Upstream has 115,669,163 parameters including compatibility heads. The standalone model has 114,046,504. Upstream loss construction runs an unmasked forward and a separate masked MLM forward. The pilot uses one pass and omits unused heads. Checkpoints use the standalone loader. |
+| Held-out validation, ProteinGym, MiniFold and CASP15 | The original contains useful downstream benchmarks. A fresh probe for each encoder avoids scoring an untrained structural head on the control. Keep the two-arm comparison primary and reserve external benchmarks for transfer. |
+| Tests, smoke builder, ROCm/Slurm, setup and packaging | All 13 original tests passed on CPU at the reviewed revision. The new kit has no import or install dependency on that checkout. Its one-GPU Slurm jobs fit within Anvil AI's published 48-hour job limit. |
+
+[Original repository at the reviewed commit](https://github.com/MichelNivard/RichPLMpipeline/tree/be678fea486fa28c26cde72cd852457c2c1bb6fb) · [Original scaling measurements](https://github.com/MichelNivard/RichPLMpipeline/blob/be678fea486fa28c26cde72cd852457c2c1bb6fb/docs/SCALING.md) · [Anvil job limits](https://docs.rcac.purdue.edu/userguides/anvil/jobs/)
+
+## Verification performed
+
+- Verified the pinned public test, validation and one training Parquet shard against the publisher's LFS digests. Packed 20,000 distinct proteins: 19,052 train, 474 validation and 474 test. The training sample contained 4,182,557 retained residues, mean 219.5.
+- Inspected a contiguous sample of 12,847 native Foldcomp records from the actual companion training archive. Found 1,856 exact full-sequence matches in the partial token cohort, of which 1,844 retained confident long-range eligibility. The files are ordered and the cohort covers only one training shard. These counts verify the join, not population coverage or transfer speed.
+- Ran forward and backward passes for **both full-sized models** on identical real 95- and 57-residue proteins on CPU. The initial MLM losses agreed. The joint pass used 307 eligible sampled pairs.
+- Ran the offline fixture from preparation through paired evaluation. Both arms stopped at the same example and token counts. A resumed CPU run was bitwise identical to uninterrupted training. The fixture verifies code paths and supplies no scientific comparison.
+- A complete 5M/15M build, publisher-wide geometry coverage, GPU throughput, actual Slurm scheduling and biological performance remain to be measured on the production setup.

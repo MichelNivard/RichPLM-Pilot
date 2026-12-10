@@ -1,0 +1,7 @@
+.venv*/
+__pycache__/
+.ruff_cache/
+work/
+runs/
+*.pt
+slurm-*.out
