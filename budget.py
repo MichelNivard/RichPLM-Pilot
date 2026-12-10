@@ -1,4 +1,4 @@
-"""Set a common token target using measured end-to-end single-H100 calibration rates."""
+"""Plan matched residue exposure and project each arm's single-H100 hours."""
 
 import argparse
 import json
@@ -20,38 +20,52 @@ def steady_rate(path):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("pack", type=Path)
-    g = p.add_mutually_exclusive_group(required=True)
+    g = p.add_mutually_exclusive_group()
     g.add_argument("--rates", nargs=2, type=float, metavar=("MLM", "JOINT"))
     g.add_argument(
         "--calibration", type=Path, help="parent of mlm/steps.jsonl and joint/steps.jsonl"
     )
     p.add_argument("--hours-per-arm", type=float, default=400)
     p.add_argument("--efficiency", type=float, default=0.9)
-    p.add_argument("--max-passes", type=int, default=3)
+    target_group = p.add_mutually_exclusive_group()
+    target_group.add_argument(
+        "--passes", type=int, help="exact whole passes over the training split"
+    )
+    target_group.add_argument("--max-passes", type=int, default=3, help="cap in rate-based mode")
     p.add_argument("--token-value", action="store_true")
     a = p.parse_args()
-    rates = a.rates or [
-        steady_rate(a.calibration / arm / "steps.jsonl") for arm in ("mlm", "joint")
-    ]
-    if min(*rates, a.hours_per_arm, a.max_passes) <= 0 or not 0 < a.efficiency <= 1:
-        p.error("invalid rates or budget")
+    if a.hours_per_arm <= 0 or not 0 < a.efficiency <= 1 or a.max_passes < 1:
+        p.error("invalid hours, efficiency or maximum passes")
+    rates = a.rates
+    if a.calibration:
+        rates = [steady_rate(a.calibration / arm / "steps.jsonl") for arm in ("mlm", "joint")]
+    if rates and any(not math.isfinite(rate) or rate <= 0 for rate in rates):
+        p.error("rates must be finite and positive")
     train = json.loads((a.pack / "manifest.json").read_text())["splits"]["train"]
-    target = math.floor(
-        min(train["tokens"] * a.max_passes, 3600 * a.hours_per_arm * a.efficiency * min(rates))
-    )
-    print(
-        target
-        if a.token_value
-        else json.dumps(
-            dict(
-                common_tokens=target,
-                passes=target / train["tokens"],
-                train_unique=train["rows"],
-                measured_residues_s=rates,
-                projected_hours=[target / (3600 * r * a.efficiency) for r in rates],
-            )
+    if a.passes is not None:
+        if a.passes < 1:
+            p.error("--passes must be a positive whole number")
+        target = train["tokens"] * a.passes
+    elif rates:
+        target = math.floor(
+            min(train["tokens"] * a.max_passes, 3600 * a.hours_per_arm * a.efficiency * min(rates))
         )
-    )
+    else:
+        p.error("set --passes, or provide calibration rates for a budget-sized target")
+    if target < 1:
+        p.error("the training target is empty")
+    report = dict(common_tokens=target, passes=target / train["tokens"], train_unique=train["rows"])
+    if a.passes is not None:
+        report["protein_presentations_per_arm"] = train["rows"] * a.passes
+    if rates:
+        hours = [target / (3600 * r * a.efficiency) for r in rates]
+        report.update(
+            measured_residues_s=rates,
+            projected_hours=hours,
+            hours_by_arm=dict(zip(("mlm", "joint"), hours)),
+            fits_hours_per_arm=max(hours) <= a.hours_per_arm,
+        )
+    print(target if a.token_value else json.dumps(report))
 
 
 if __name__ == "__main__":

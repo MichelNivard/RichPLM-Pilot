@@ -17,6 +17,7 @@ exec 9>"$dest/.job.lock"
 flock -n 9 || { echo "Another job owns $dest" >&2; exit 1; }
 if [[ -f "$dest/final.pt" ]]; then exit 0; fi
 extra=(--geometry "$GEO")
+if [[ -n "${DISTANCE_MODE:-}" ]]; then extra+=(--distance-mode "$DISTANCE_MODE"); fi
 if [[ "$MODE" == "calibrate" ]]; then extra+=(--log-every 10); fi
 "$PYTHON" "$KIT/train.py" "$PACK" "$dest" --arm "$ARM" --tokens "$TOKENS" \
     --padded-tokens "${PADDED_TOKENS:-8192}" --minutes "$CHUNK_MINUTES" "${extra[@]}"

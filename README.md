@@ -1,85 +1,128 @@
 # RichPLM Pilot
 
-Train two single-sequence protein encoders from random initialization on the same proteins. Both predict masked amino acids. From its first update the joint model also predicts the corresponding withheld Foldseek 3Di tokens and distances between sampled residue pairs. At inference both take an amino-acid sequence alone.
+Does a protein language model learn more about structure when it has to predict structure from its very first update? Train two 114M-parameter encoders from the same random initialization. Both see the same amino-acid sequences and predict the same masked residues. The joint model also predicts the withheld Foldseek 3Di state at those positions and a Cα distance for every confident residue pair in each available structure. At inference, both models take an amino-acid sequence alone.
 
-The default experiment uses a 114M-parameter encoder, a 5M-protein cohort and a working budget of 1,000 H100-hours. The packer accepts a ceiling of 15M proteins. Calibration sets the number of residues that both arms can actually see. The code is standalone. The original RichPLM repository, an MSA search database, a teacher checkpoint and an AlphaFold installation are unnecessary.
+**Why defer multiple sequence alignments (MSAs)?** The original proposal also trains on evolutionary profiles. Computing a position-specific scoring matrix (PSSM) from a finished alignment is relatively cheap. Searching for homologues and building alignments for millions of proteins is the expensive preparation step. This pilot uses published 3Di tokens and AlphaFold coordinates, so a CPU workstation can prepare the supervision without running a structure predictor or an MSA search. With the full allocation, we can add MSA-derived profiles and coevolution targets and measure what they contribute beyond structure. [Original scaling measurements](https://github.com/MichelNivard/RichPLMpipeline/blob/be678fea486fa28c26cde72cd852457c2c1bb6fb/docs/SCALING.md)
 
-[Experiment, data alternatives, budget and repository review](EXPERIMENT.md)
+**What counts as equal training?** The recipe below gives each arm one complete pass over the same training split. Every retained protein appears exactly once per arm, with the same crop, batch order and amino-acid mask. Slurm time limits govern checkpointing. The two jobs may use different GPU-hours. The allocation is 1,000 H100-hours, with ceilings of 400 per training arm and 200 shared across calibration, evaluation and recovery. [Experiment design, alternative datasets and original repo review](EXPERIMENT.md)
 
-## 1. Prepare on a CPU workstation
+## 1. Get the code and prepare the cohort on CPU
 
-Use Python 3.12, curl and a local SSD. Allow about 170–200 GB free for the default build. This includes the published 63.8 GB coordinate archive and a second copy while extracting it. Fetch the archive once. The structured training inputs are much smaller.
+On a workstation or cluster CPU node, use Python 3.12, curl and local SSD space. For 5M proteins, allow roughly 200 GB or more while the 63.8 GB archive, extracted database, join scratch and final tracks coexist. At a mean retained length of 220 and complete matching, the final AA/3Di and Cα tracks together use about 8.8 GB before indexes. Allow extra space if you increase the cohort.
 
 ```bash
+git clone https://github.com/MichelNivard/RichPLM-Pilot.git
+cd RichPLM-Pilot
 python3.12 -m venv .venv-prep
 source .venv-prep/bin/activate
 python -m pip install -r requirements-prep.txt
 python prepare.py work --cap 5000000
 ```
 
-This downloads the pinned paired-token release, selects across all training shards, preserves the published validation and test splits, and joins the companion Foldcomp coordinate records. The default prepares geometry for a deterministic 20% draw of the training coordinate database and all available held-out structures. Set `--keep-train 1` for full coverage. The observed count for each split is in the geometry manifest. Use `--tokens-only` for a cheaper first pass. Rerunning the same full command reuses completed stages. The coordinate scan resumes from committed offsets. An interrupted token-pack build restarts that stage.
+The cap includes the published validation and test splits. Filtering and deduplication determine the final training count. At most one contiguous crop of up to 512 residues is kept per protein. The maximum supported cap is 15,000,000.
 
-Copy only `work/pack-5000000/`, `work/geometry-5000000-0.2/` and this repository to the server. Training only reads the split directories and manifests. You can omit `identity.sqlite` on the training server. Keep it with the local pack for future coordinate joins.
+## 2. Check how many proteins have usable coordinates
 
-## 2. Install on the GPU server
-
-Use a site-supported CUDA-enabled PyTorch 2.5+ environment. Inside that environment, the only other training dependency is NumPy. For a CUDA module or container that already provides PyTorch, use its Python interpreter when creating the virtual environment.
+The default tries **every source structure in every split**. It matches by full amino-acid sequence, applies the same crop to all tracks, and keeps coordinates when at least two residues have finite Cα positions and pLDDT ≥70. A protein without usable coordinates still contributes to masked-AA and 3Di training. Read the actual counts before booking GPUs.
 
 ```bash
+pack=work/pack-5000000
+geo=work/geometry-5000000-1-v2
+python - "$pack" "$geo" <<'PY'
+import json, sys
+from pathlib import Path
+pack, geo = [json.loads((Path(p) / "manifest.json").read_text()) for p in sys.argv[1:]]
+for split, counts in pack["splits"].items():
+    c = geo["coverage"][split]
+    print(f"{split}: {counts['rows']:,} proteins, {counts['tokens']:,} residues, "
+          f"{c['with_coordinates']:,} proteins with coordinates ({c['fraction']:.1%})")
+PY
+```
+
+**Proteins and pairs are separate choices.** The default distance loss uses every distinct pair of confident residues within each retained crop, including sequence neighbours. A fully confident 220-residue crop contributes 24,090 pairs. We store three coordinates per residue and compute the distances when a batch is used. The optional `--keep-train 0.2` samples 20% of source training **structures** during preparation. The optional `--distance-mode sampled` in the trainer samples **pairs** within crops. Both defaults use all eligible data.
+
+Rerun the same preparation command after an interruption. It reuses the downloaded archive and finished token pack, and resumes the coordinate scan at its last saved offset. If you already built the older 20% dataset, use the same `work` directory. The new full-coverage geometry gets its own directory. Keep the local `identity.sqlite` for coordinate joins.
+
+## 3. Move the finished data and install the training environment
+
+If preparation and training share a filesystem, continue in the same checkout and skip the transfer. Otherwise, run the following from the workstation checkout. Replace the server and project path with your account and a directory visible from the compute nodes. Use a fresh project directory for this deployment.
+
+```bash
+server=YOUR_USER@YOUR_CLUSTER
+project=/path/to/shared/RichPLM-Pilot
+ssh "$server" "mkdir -p '$project/work'"
+git archive HEAD | ssh "$server" "tar -x -C '$project'"
+rsync -a --partial --exclude=identity.sqlite "$pack" "$geo" "$server:$project/work/"
+```
+
+On the server, change into the project directory and activate the site's CUDA-enabled PyTorch environment. Create the venv with its Python. The trainer needs PyTorch 2.5–2.x and NumPy. Keep the same environment active for all submissions.
+
+```bash
+cd /path/to/shared/RichPLM-Pilot
 python -m venv --system-site-packages .venv
 source .venv/bin/activate
 python -m pip install -r requirements-train.txt
 ```
 
-For a quick offline integration check on a CPU machine with both sets of requirements installed, run `python smoke.py`. It creates temporary data, runs both arms, reloads their checkpoints, fits the probes and checks that a resumed CPU run matches uninterrupted training. For GPU setup, check `python -c 'import torch; print(torch.__version__, torch.cuda.get_device_name(0))'` inside a GPU allocation.
+For an optional offline CPU check, install both requirements files into one environment and run `python smoke.py`. It tests two complete passes, distance values and gradients, checkpoint/resume and evaluation.
 
-## 3. Calibrate, train and evaluate with Slurm
+## 4. Calibrate on the actual H100s
 
-Run these commands from the repository root with the training environment active. Set the account to your Anvil AI allocation. Use persistent project or scratch paths visible from the compute nodes. The example uses paths relative to your current directory.
+Run from the server project directory. Set the account to your allocation and choose a fresh run directory. The supplied Slurm script requests one GPU on Anvil's AI partition. At another site, edit the partition and GPU resource lines in `anvil.sbatch` first.
 
 ```bash
-account=YOUR_ANVIL_AI_ACCOUNT
+account=YOUR_SLURM_ACCOUNT
 pack=work/pack-5000000
-geo=work/geometry-5000000-0.2
-runs=runs/pilot
-
+geo=work/geometry-5000000-1-v2
+runs=runs/5m-full-one-pass
+export PADDED_TOKENS=8192 DISTANCE_MODE=full TRAIN_PASSES=1
 bash submit.sh calibrate "$account" "$pack" "$geo" "$runs"
+squeue -u "$USER"
 ```
 
-After both calibration jobs finish, run the budget calculation. It uses sustained non-padding residues per second for each arm, leaves a 10% time margin, and caps training at three passes through the cohort.
+After **both** calibration jobs finish, run the planner. Calibration uses separate checkpoints. Production starts both models from scratch.
 
 ```bash
-python budget.py "$pack" --calibration "$runs/calibrate"
-bash submit.sh train "$account" "$pack" "$geo" "$runs"
+python budget.py "$pack" --passes "$TRAIN_PASSES" --calibration "$runs/calibrate"
 ```
 
-The two Slurm arrays may run concurrently, each using one H100 at a time. Within each arm the 12-hour jobs run serially and resume from `latest.pt`. Each arm requests at most 33 × 12 = 396 hours in one submission. Completed checkpoints make later array tasks exit immediately. Submit the production arrays once. Check elapsed usage with `sacct` and your allocation balance before any additional submission. If a hardware or queue issue interrupts a job, the next task resumes from its last atomic checkpoint. Logs are written to the run directory.
+Read `common_tokens`, `protein_presentations_per_arm` and `hours_by_arm`. The time estimates include 10% headroom. The fixed-pass target comes directly from the training manifest. If either estimate exceeds 400 hours, choose a smaller common cohort and recalibrate both arms in a fresh run directory before production. If trying 15M, prepare and measure that pack first.
 
-Once both `train/*/final.pt` files exist, evaluate validation first. Use the test split after fixing the analysis.
+## 5. Train both arms to completion
+
+In the same shell, with the settings from step 4, submit the pair once.
+
+```bash
+TRAIN_PASSES=1 bash submit.sh train "$account" "$pack" "$geo" "$runs"
+```
+
+Each arm runs a serial Slurm array of up to 33 × 12 hours on one H100. An array task saves `latest.pt` before its wall limit and the next task resumes. The trainer writes `final.pt` only after reaching the target. Subsequent tasks exit immediately. Check job logs under `$runs` and actual billed time with `sacct`. If an array exhausts its time before completing, its checkpoint represents an unfinished arm. Both final checkpoints are required for comparison.
+
+For a direct launch without Slurm, compute the target once and pass it to both trainers.
+
+```bash
+tokens=$(python budget.py "$pack" --passes 1 --token-value)
+python train.py "$pack" "$runs/train/mlm" --arm mlm --geometry "$geo" --tokens "$tokens"
+python train.py "$pack" "$runs/train/joint" --arm joint --geometry "$geo" --tokens "$tokens" --distance-mode full
+```
+
+Use a fresh run directory for a new experiment. The launcher defaults to one whole pass. For earlier budget-sized experiments, set `TRAIN_PASSES=auto` to select the original planner, which uses the slower measured rate to choose a common residue target and can end partway through a pass.
+
+## 6. Compare validation, then test
 
 ```bash
 bash submit.sh valid "$account" "$pack" "$geo" "$runs"
-# After both validation jobs have completed
+# Once both validation jobs finish:
 python compare.py "$runs/valid/mlm" "$runs/valid/joint"
 
+# After fixing the analysis, submit test and wait for both jobs:
 bash submit.sh test "$account" "$pack" "$geo" "$runs"
-# After both test jobs have completed
+# Once both test jobs finish:
 python compare.py "$runs/test/mlm" "$runs/test/joint"
 ```
 
-The comparison reports joint-minus-MLM differences and paired 95% bootstrap intervals. Higher long-range contact precision and 3Di accuracy are better. Lower masked-AA negative log likelihood is better. The structural readouts are fresh probes fitted to each frozen encoder with identical training data, masks where applicable, initialization and optimizer budget.
-
-## Running elsewhere
-
-For another Slurm cluster, change the partition and GPU resource directive in `anvil.sbatch` to match the site. Adjust the wall times and chunk lengths together if needed. The Python entry points also run directly. Provide both arms with the same pack, geometry index, common token target, padded batch budget and seed. The MLM arm uses the geometry index only to match ordering; the encoder sees only AA IDs in every arm.
-
-```bash
-python train.py "$pack" "$runs/train/mlm" --arm mlm --geometry "$geo" --tokens 100000000
-python train.py "$pack" "$runs/train/joint" --arm joint --geometry "$geo" --tokens 100000000
-```
-
-The example token target is for a short run. Each trainer finishes the last minibatch, so the two jobs overshoot by the same small number of residues. Set `PADDED_TOKENS` before calibration and leave it fixed for both production arms. The default is 8,192 padded tokens per step. Aim for sustained throughput on representative input. A short sequence-only benchmark on a single length bucket gives an optimistic budget.
+The comparison checks the training stream and final position, and prints the matched protein and residue counts. For one pass these should equal the training counts in step 2. The primary outcome is the paired difference in long-range contact precision at L/5. Both frozen encoders receive identically trained structural probes. The report also gives 3Di accuracy, masked-AA negative log likelihood and paired 95% bootstrap intervals.
 
 ## Data attribution
 
-The AA and 3Di pairs are from Heinzinger and colleagues’ ProstT5 dataset. The coordinates come from the authors’ companion Foldcomp release of AlphaFold DB predictions. Cite ProstT5, Foldseek, Foldcomp and AlphaFold DB when reporting this experiment. The token card lists MIT and the coordinate deposit lists CC BY 4.0. The downloads retain their source terms. [Paired records](https://huggingface.co/datasets/Rostlab/ProstT5Dataset/tree/a35fbb7dc26c2e00225098b55153044d76ebff4e) · [Coordinate deposit](https://zenodo.org/records/14361626) · [Foldcomp](https://github.com/steineggerlab/foldcomp) · [Purdue Anvil AI](https://support.access-ci.org/documentation/resources/anvil-ai)
+Cite ProstT5, Foldseek, Foldcomp and AlphaFold DB. The paired-token data card lists MIT and the coordinate deposit lists CC BY 4.0. [Paired records](https://huggingface.co/datasets/Rostlab/ProstT5Dataset/tree/a35fbb7dc26c2e00225098b55153044d76ebff4e) · [Coordinate deposit](https://zenodo.org/records/14361626) · [Foldcomp](https://github.com/steineggerlab/foldcomp) · [Purdue Anvil AI](https://support.access-ci.org/documentation/resources/anvil-ai)

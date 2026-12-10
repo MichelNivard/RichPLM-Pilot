@@ -34,7 +34,12 @@ def main():
     )
     parser.add_argument("--padded-tokens", type=int, default=8192)
     parser.add_argument("--seed", type=int, default=7)
-    parser.add_argument("--pairs", type=int, default=256)
+    parser.add_argument(
+        "--distance-mode",
+        choices=("full", "sampled"),
+        help="joint arm geometry loss (new runs default to full)",
+    )
+    parser.add_argument("--pairs", type=int, default=256, help="proposals per crop in sampled mode")
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--tiny", action="store_true", help="integration fixture architecture")
     parser.add_argument("--save-every", type=int, default=500)
@@ -74,9 +79,15 @@ def main():
     )
     args.run.mkdir(parents=True, exist_ok=True)
     latest = args.run / "latest.pt"
+    distance_mode = args.distance_mode or "full"
     step = tokens = epoch = cursor = proteins = 0
     if latest.exists():
         ck = torch.load(latest, map_location="cpu", weights_only=False)
+        if args.arm == "joint":
+            previous_mode = ck["signature"].get("distance_mode", "sampled")
+            ck["signature"]["distance_mode"] = previous_mode
+            distance_mode = args.distance_mode or previous_mode
+            signature["distance_mode"] = distance_mode
         if ck["signature"] != signature:
             raise ValueError("resume configuration or data changed")
         model.load_state_dict(ck["model_state_dict"])
@@ -86,6 +97,8 @@ def main():
             torch.cuda.set_rng_state(ck["cuda_rng"], device)
         step, tokens, epoch, cursor, proteins = ck["position"]
         del ck
+    elif args.arm == "joint":
+        signature["distance_mode"] = distance_mode
 
     def save():
         base = dict(
@@ -129,7 +142,9 @@ def main():
             optimizer.param_groups[0]["lr"] = 3e-4 * ratio
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_cuda):
-                loss, parts = step_loss(model, batch, args.arm, args.seed, step, args.pairs)
+                loss, parts = step_loss(
+                    model, batch, args.arm, args.seed, step, args.pairs, distance_mode
+                )
             if step == 0 and args.arm == "joint" and parts["eligible_pairs"].item() == 0:
                 raise ValueError(
                     "first update has no geometry labels; increase coverage or batch size"

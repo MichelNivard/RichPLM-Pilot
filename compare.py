@@ -21,11 +21,23 @@ def main():
     a = p.parse_args()
     base, b = read(a.baseline)
     joint, j = read(a.joint)
+    if base.get("probe_distance_mode", "sampled") != joint.get("probe_distance_mode", "sampled"):
+        raise ValueError("unmatched distance objective for frozen probes")
+    if base.get("training_stream") != joint.get("training_stream"):
+        raise ValueError("unmatched training stream")
     for key in ("seed", "split", "pack", "geom", "train_position", "probe_steps"):
         if base[key] != joint[key]:
             raise ValueError(f"unmatched {key}")
     if base["arm"] != "mlm" or joint["arm"] == "mlm":
         raise ValueError("specify baseline then structural arm")
+    _, residues, _, _, proteins = base["train_position"]
+    print(
+        json.dumps(
+            dict(
+                matched_training_protein_presentations=proteins, matched_training_residues=residues
+            )
+        )
+    )
     if len(b) != len(j) or any(
         (x["row"], x["masked"], x["n"], x["tested_pairs"])
         != (y["row"], y["masked"], y["n"], y["tested_pairs"])

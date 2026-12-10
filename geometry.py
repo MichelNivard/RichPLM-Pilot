@@ -76,8 +76,7 @@ def attach(pdb, split, key, match, work):
     row, start, n = match
     xyz = coords[start : start + n].copy()
     keep = (scores[start : start + n] >= 70) & np.isfinite(xyz).all(axis=1)
-    positions = np.flatnonzero(keep)
-    if len(positions) < 2 or positions[-1] - positions[0] < 24:
+    if keep.sum() < 2:
         return "low_confidence"
     xyz -= xyz[keep].mean(0)
     xyz[~keep] = np.nan
@@ -98,12 +97,12 @@ def ingest(db, split, fraction, ids, work):
         idx.seek(pos)
         for i, line in enumerate(idx, 1):
             key, off, size = map(int, line.split())
-            draw = (
-                int.from_bytes(hashlib.blake2b(str(key).encode(), digest_size=8).digest(), "big")
-                / 2**64
-            )
             why = "subsampled"
-            if draw < fraction:
+            if (
+                fraction == 1
+                or int.from_bytes(hashlib.blake2b(str(key).encode(), digest_size=8).digest(), "big")
+                < fraction * 2**64
+            ):
                 src.seek(off)
                 blob = src.read(size)
                 if len(blob) != size or blob[:4] != b"FCMP":
@@ -136,14 +135,24 @@ def main():
     p.add_argument("out", type=Path)
     for s in ("train", "valid", "test"):
         p.add_argument("--" + s + "-db", type=Path, required=True)
-    p.add_argument("--keep-train", type=float, default=0.20)
+    p.add_argument(
+        "--keep-train",
+        type=float,
+        default=1.0,
+        help="fraction of source training structures to try (default: all)",
+    )
     a = p.parse_args()
     if not 0 < a.keep_train <= 1 or a.out.exists():
         p.error("choose a new output and 0 < keep-train <= 1")
     a.out.parent.mkdir(parents=True, exist_ok=True)
     pack_hash = sha256(a.pack / "manifest.json")
     dbs = {s: getattr(a, s + "_db") for s in ("valid", "test", "train")}
-    identity = {"pack_sha256": pack_hash, "fraction": a.keep_train, "sources": {}}
+    identity = {
+        "pack_sha256": pack_hash,
+        "fraction": a.keep_train,
+        "min_confident_residues": 2,
+        "sources": {},
+    }
     for s, f in dbs.items():
         identity["sources"][s] = [
             str(f.resolve()),
@@ -169,7 +178,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=a.out.parent) as tmp:
         dest = Path(tmp) / "geometry"
         dest.mkdir()
-        digests = {}
+        digests, coverage = {}, {}
         for s in dbs:
             if stats[s].get("matched", 0) == 0:
                 raise ValueError(f"zero usable matches in {s}: {stats[s]}")
@@ -187,9 +196,15 @@ def main():
             ptrfile = dest / (s + ".ptr")
             pointer.tofile(ptrfile)
             digests[s] = [sha256(ptrfile), sha256(xyzfile)]
+            matched = int(np.count_nonzero(pointer >= 0))
+            coverage[s] = {
+                "with_coordinates": matched,
+                "packed_proteins": len(pointer),
+                "fraction": matched / len(pointer),
+            }
         (dest / "manifest.json").write_text(
             json.dumps(
-                {**identity, "stats": stats, "sha256": digests},
+                {**identity, "stats": stats, "coverage": coverage, "sha256": digests},
                 sort_keys=True,
                 indent=2,
             )
@@ -197,7 +212,7 @@ def main():
         dest.rename(a.out)
     work.close()
     work_path.unlink()
-    print(json.dumps(stats))
+    print(json.dumps({"stats": stats, "coverage": coverage}))
 
 
 if __name__ == "__main__":

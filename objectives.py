@@ -1,4 +1,4 @@
-"""One AA-only forward, with masked residue labels and sampled symmetric geometry."""
+"""One AA-only forward, with masked residue labels and symmetric distance supervision."""
 
 import math
 
@@ -52,7 +52,33 @@ def sampled_distance(model, hidden, xyz, valid, count, generator):
     return ((scores - target).square() * use).sum() / use.sum().clamp_min(1), use.sum()
 
 
-def step_loss(model, batch, arm, seed, step, pairs):
+def distance_scores(model, hidden, separation):
+    left = model.distance_left_head(hidden)
+    right = model.distance_right_head(hidden)
+    directed = torch.bmm(left, right.transpose(1, 2)).float()
+    symmetric = (directed + directed.transpose(1, 2)) / (2 * math.sqrt(model.pair_rank))
+    return symmetric + model.distance_relpos_bias(separation).squeeze(-1).float()
+
+
+def full_distance(model, hidden, xyz, valid):
+    confident = valid & torch.isfinite(xyz).all(-1)
+    rows = torch.where(confident.sum(1) >= 2)[0]
+    if rows.numel() == 0:
+        return hidden.new_zeros((), dtype=torch.float32), rows.new_zeros(())
+    confident = confident[rows]
+    coords = torch.where(confident[..., None], xyz[rows].float(), 0.0)
+    pos = torch.arange(coords.shape[1], device=coords.device)
+    separation = (pos[:, None] - pos).abs()
+    scores = distance_scores(model, hidden[rows], separation)
+    with torch.autocast(coords.device.type, enabled=False):
+        target = torch.cdist(coords, coords).clamp_max_(64).log1p_()
+    use = (pos[:, None] < pos) & confident[:, :, None] & confident[:, None, :]
+    counts = use.sum((1, 2))
+    sums = (scores - target).square().masked_fill(~use, 0).sum((1, 2))
+    return (sums / counts).mean(), counts.sum()
+
+
+def step_loss(model, batch, arm, seed, step, pairs, distance_mode="full"):
     aa, valid, ss, xyz = batch
     gen = torch.Generator(device=aa.device).manual_seed(seed + step)
     inputs, selected = corrupt(aa, valid, gen)
@@ -74,7 +100,10 @@ def step_loss(model, batch, arm, seed, step, pairs):
         parts["3di"] = tokens.detach()
         loss = loss + 0.5 * tokens
     if arm == "joint":
-        distance, labels = sampled_distance(model, output["hidden"], xyz, valid, pairs, gen)
+        if distance_mode == "full":
+            distance, labels = full_distance(model, output["hidden"], xyz, valid)
+        else:
+            distance, labels = sampled_distance(model, output["hidden"], xyz, valid, pairs, gen)
         parts.update(distance=distance.detach(), eligible_pairs=labels.detach())
         loss = loss + 0.25 * distance
     return loss, parts

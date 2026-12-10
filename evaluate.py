@@ -3,7 +3,6 @@
 import argparse
 import csv
 import json
-import math
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +10,7 @@ import torch
 import torch.nn.functional as F
 from batches import Corpus
 from model import load_checkpoint_model
-from objectives import corrupt, sampled_distance
+from objectives import corrupt, distance_scores, full_distance
 from torch import nn
 
 
@@ -34,8 +33,7 @@ def probe_fit(model, probe, data, steps, seed, device):
             aa, good, ss, xyz = data.get(rows, True, True, device)
             with torch.no_grad():
                 hidden = model(aa, good)["hidden"]
-            gen = torch.Generator(device=device).manual_seed(seed + step)
-            dist, _ = sampled_distance(probe, hidden, xyz, good, 256, gen)
+            dist, _ = full_distance(probe, hidden, xyz, good)
             loss = dist + F.cross_entropy(probe.ss(hidden).transpose(1, 2), ss, ignore_index=-100)
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -66,12 +64,9 @@ def score(model, probe, data, seed, device):
         )
         if data.ptr[row] >= 0:
             length = result["n"]
-            h = hidden[0, :length]
-            left, right = probe.distance_left_head(h), probe.distance_right_head(h)
-            pred = (left @ right.T + right @ left.T) / (2 * math.sqrt(probe.pair_rank))
             pos = torch.arange(length, device=device)
             sep = (pos[:, None] - pos).abs()
-            pred += probe.distance_relpos_bias(sep).squeeze(-1)
+            pred = distance_scores(probe, hidden[:, :length], sep)[0]
             coord = xyz[0, :length].float()
             ok = torch.isfinite(coord).all(1)
             i, j = torch.where(torch.triu((sep >= 24) & ok[:, None] & ok[None, :], diagonal=1))
@@ -125,10 +120,14 @@ def main():
         macro_3di=np.mean([r["ss_accuracy"] for r in results]),
         macro_contact_precision=np.mean(contacts) if contacts else None,
         probe_steps=a.probe_steps,
+        probe_distance_mode="full",
         seed=a.seed,
         pack=ck["signature"]["pack"],
         geom=sha256(a.geometry / "manifest.json"),
         train_position=ck["position"],
+        training_stream={
+            key: ck["signature"][key] for key in ("seed", "batch", "tokens", "pack", "geo")
+        },
         arm=ck["signature"]["arm"],
         checkpoint_sha256=sha256(a.checkpoint),
     )

@@ -15,7 +15,9 @@ for f in "$PACK/manifest.json" "$GEO/manifest.json"; do test -r "$f"; done
 case "$MODE" in
     calibrate) opts=(--time=01:00:00); export TOKENS=1000000000000 CHUNK_MINUTES=50 ;;
     train) opts=(--time=12:00:00 --array=1-33%1)
-           TOKENS="$("$PYTHON" "$KIT/budget.py" "$PACK" --calibration "$RUNS/calibrate" --token-value)"
+           target=(--passes "${TRAIN_PASSES:-1}")
+           if [[ "${TRAIN_PASSES:-1}" == auto ]]; then target=(--calibration "$RUNS/calibrate"); fi
+           TOKENS="$("$PYTHON" "$KIT/budget.py" "$PACK" "${target[@]}" --token-value)"
            export TOKENS CHUNK_MINUTES=700 ;;
     valid|test) opts=(--time=08:00:00) ;;
     *) echo "Unknown mode: $MODE" >&2; exit 2 ;;

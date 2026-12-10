@@ -1,5 +1,8 @@
 """Offline CPU integration test. Generates disposable peptide geometry to test the wiring."""
 
+import itertools
+import json
+import math
 import os
 import subprocess
 import sys
@@ -12,6 +15,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 from geometry import AA3
+from evaluate import Probe
+from objectives import full_distance
 from pack import PROST
 
 HERE = Path(__file__).resolve().parent
@@ -54,7 +59,43 @@ def fixture(root):
         )
 
 
+def check_distances():
+    torch.manual_seed(19)
+    probe = Probe(8)
+    h = torch.randn(4, 7, 8, requires_grad=True)
+    with torch.no_grad():
+        probe.distance_relpos_bias.weight.normal_()
+    xyz = torch.randn(4, 7, 3) * 40
+    valid = torch.ones(4, 7, dtype=torch.bool)
+    valid[0, 5:] = False
+    xyz[0, 2, 0] = torch.nan
+    xyz[2] = torch.nan
+    valid[3, 1:] = False
+    actual, count = full_distance(probe, h, xyz, valid)
+    reference = []
+    for row in (0, 1):
+        losses = []
+        confident = torch.where(valid[row] & xyz[row].isfinite().all(-1))[0].tolist()
+        for i, j in itertools.combinations(confident, 2):
+            left, right = probe.distance_left_head, probe.distance_right_head
+            pred = (left(h[row, i]) @ right(h[row, j]) + left(h[row, j]) @ right(h[row, i])) / (
+                2 * math.sqrt(probe.pair_rank)
+            ) + probe.distance_relpos_bias.weight[j - i, 0]
+            target = torch.log1p(torch.dist(xyz[row, i], xyz[row, j]).clamp_max(64))
+            losses.append((pred - target).square())
+        reference.append(torch.stack(losses).mean())
+    expected = torch.stack(reference).mean()
+    assert count.item() == 6 + 21
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, h)[0], torch.autograd.grad(expected, h)[0]
+    )
+    zero, n = full_distance(probe, h[2:], xyz[2:], valid[2:])
+    assert zero.item() == n.item() == 0
+
+
 def main():
+    check_distances()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         fixture(root)
@@ -78,16 +119,35 @@ def main():
             "valid",
             "--test-db",
             "test",
-            "--keep-train",
-            1,
         )
+        coverage = json.loads((root / "geo/manifest.json").read_text())["coverage"]
+        assert all(split["fraction"] == 1 for split in coverage.values())
+        train = json.loads((root / "pack/manifest.json").read_text())["splits"]["train"]
+        tokens = int(
+            subprocess.check_output(
+                [
+                    sys.executable,
+                    HERE / "budget.py",
+                    root / "pack",
+                    "--passes",
+                    "2",
+                    "--rates",
+                    "1",
+                    "2",
+                    "--hours-per-arm",
+                    "0.01",
+                    "--token-value",
+                ]
+            )
+        )
+        assert tokens == 2 * train["tokens"]
         for arm in ("mlm", "joint"):
             flags = ("--geometry", "geo")
             args = (
                 "--arm",
                 arm,
                 "--tokens",
-                3200,
+                tokens,
                 "--padded-tokens",
                 512,
                 "--device",
@@ -115,10 +175,14 @@ def main():
         whole = torch.load(root / "uninterrupted/final.pt", weights_only=False)
         base = torch.load(root / "mlm/final.pt", weights_only=False)
         assert base["position"] == resumed["position"] == whole["position"]
+        assert resumed["position"][1] == tokens and resumed["position"][4] == 2 * train["rows"]
+        assert resumed["signature"]["distance_mode"] == "full"
         for key, v in resumed["model_state_dict"].items():
             torch.testing.assert_close(v, whole["model_state_dict"][key], rtol=0, atol=0)
         run("compare", "eval-mlm", "eval-joint")
-        print("PASS: both arms, geometry, frozen probes, matched exposure and bitwise CPU resume")
+        print(
+            "PASS: full pair loss and gradients, two exact passes per arm, frozen probes and bitwise CPU resume"
+        )
 
 
 if __name__ == "__main__":

@@ -40,7 +40,12 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("work", type=Path)
     p.add_argument("--cap", type=int, default=5_000_000)
-    p.add_argument("--keep-train", type=float, default=0.2)
+    p.add_argument(
+        "--keep-train",
+        type=float,
+        default=1.0,
+        help="fraction of source training structures to try (default: all)",
+    )
     p.add_argument("--tokens-only", action="store_true")
     args = p.parse_args()
     if not 1000 <= args.cap <= 15_000_000 or not 0 < args.keep_train <= 1:
@@ -61,7 +66,7 @@ def main():
     if args.tokens_only:
         print(pack)
         return
-    geo = work / f"geometry-{args.cap}-{args.keep_train:g}"
+    geo = work / f"geometry-{args.cap}-{args.keep_train:g}-v2"
     if (geo / "manifest.json").is_file():
         from fetch import sha256
 
