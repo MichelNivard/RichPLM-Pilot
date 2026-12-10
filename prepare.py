@@ -47,12 +47,24 @@ def main():
         help="fraction of source training structures to try (default: all)",
     )
     p.add_argument("--tokens-only", action="store_true")
+    p.add_argument("--pack", type=Path, help="join coordinates to an existing selected pack")
+    p.add_argument(
+        "--screen-fasta",
+        action="store_true",
+        help="prepare a candidate pool with full training chains",
+    )
     args = p.parse_args()
     if not 1000 <= args.cap <= 15_000_000 or not 0 < args.keep_train <= 1:
         p.error("cap must be 1,000..15,000,000 and keep-train in (0,1]")
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
-    pack = work / f"pack-{args.cap}"
+    pack = (
+        args.pack.resolve()
+        if args.pack
+        else work / (f"pool-{args.cap}" if args.screen_fasta else f"pack-{args.cap}")
+    )
+    if args.pack and not (pack / "manifest.json").is_file():
+        p.error("--pack must name a completed pack")
 
     def run(script, *params):
         subprocess.run(
@@ -62,11 +74,18 @@ def main():
 
     if not (pack / "manifest.json").is_file():
         run("fetch", work / "parquet")
-        run("pack", work / "parquet", pack, "--cap", args.cap)
+        run(
+            "pack",
+            work / "parquet",
+            pack,
+            "--cap",
+            args.cap,
+            *(["--screen-fasta"] if args.screen_fasta else []),
+        )
     if args.tokens_only:
         print(pack)
         return
-    geo = work / f"geometry-{args.cap}-{args.keep_train:g}-v2"
+    geo = work / f"geometry-{pack.name if args.pack else args.cap}-{args.keep_train:g}-v2"
     if (geo / "manifest.json").is_file():
         from fetch import sha256
 

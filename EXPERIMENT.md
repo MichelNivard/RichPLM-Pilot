@@ -48,7 +48,7 @@ For a cheaper approximation, `--distance-mode sampled` draws 256 unordered pair 
 |---|---:|---|
 | MLM baseline | 400 h | One whole pass over the shared training split |
 | Joint model | 400 h | Identical data and initialization |
-| Calibration and sizing | 20 h | Default jobs request one hour per arm. Use extra only to resolve throughput, I/O or memory issues. |
+| Calibration and sizing | 20 h | Two 10-hour H100 reservations measure sustained throughput on a representative screened cohort. |
 | Evaluation | 120 h | Held-out masked AA and shared frozen probes first, external experimental transfer next |
 | Recovery or confirmatory work | 60 h | Cover interruptions or a matched short-seed replication following the primary result |
 | **Total** | **1,000 h** | These are spending ceilings. Surplus can stay unspent. |
@@ -57,11 +57,14 @@ At mean retained length 220, one full 5M pass is approximately 1.10B real residu
 
 | Illustrative slower-arm rate | Usable tokens per arm after headroom | Implication |
 |---:|---:|---|
-| 1,000 residues/s | 1.296B | One 5M pass fits, a full 15M pass does not |
-| 2,500 residues/s | 3.240B | Almost three 5M passes or one 15M pass |
-| 5,000 residues/s | 6.480B | Enough for a 15M pass with room for repeat exposure |
+| 1,000 residues/s | 1.296B | Approximately 5.9M distinct training proteins |
+| 2,000 residues/s | 2.592B | Approximately 11.8M distinct training proteins |
+| 2,550 residues/s | 3.305B | Approximately 15M before screening and the staging ceiling |
 
-**Decision rule.** Begin by preparing 5M and calibrate both arms. If the slower arm clears the threshold for 15M and local preparation is acceptable, choose 15M for a broader one-pass comparison. Rebuild and recalibrate on that final cohort before launching production. At lower rates, keep the 5M cohort. If one complete pass exceeds the cap, prepare a smaller shared cohort and recalibrate before launching either arm. Fix the cohort and target before looking at test outcomes. The deployment recipe fixes one complete pass per arm. The earlier rate-based option chooses a shared target of up to three passes and may stop partway through an epoch. Report actual GPU-hours separately for each arm.
+**Decision rule.** Prepare a candidate token pool across the source shards and exclude external test proteins and close sequence matches. Calibrate on a seeded random sample of 100,000 eligible proteins. Compute the single-pass budget using the slower sustained rate and 10% headroom. Walk the same seeded ordering and freeze the longest prefix with total cropped residues at or below that budget. Both arms use that manifest once. Compare the projected hours against the actual Slurm accounting when reporting results.
+
+**External validation.** The functional endpoints are the paired within-assay correlations on the prespecified full-context ProteinGym panel and EC-label retrieval on CLEAN New-392. Report the full-context activity subset separately. DeepLoc HPA measures localization using a fixed linear probe, and TAPE supplies a remote-fold positive control. See the [deployment recipe](README.md) for assay-panel counts, exclusions, windowed analyses, the sequence-similarity baseline, and comparison commands.
+
 
 ## Reading the result
 
@@ -93,4 +96,6 @@ Reviewed the complete tracked tree on its only remote branch, commit `be678fea48
 - Inspected a contiguous sample of 12,847 native Foldcomp records from the actual companion training archive. Found 1,856 exact full-sequence matches in the partial token cohort, of which 1,844 retained confident long-range eligibility. The files are ordered and the cohort covers only one training shard. These counts verify the join, not population coverage or transfer speed.
 - Ran forward and backward passes for **both full-sized models** on identical real 95- and 57-residue proteins on CPU. The initial MLM losses agreed. The joint pass used 4,273 eligible pairs in the global loss and 2,211 of those in the long-range loss. The earlier sampled implementation used 307 eligible proposals on the same batch.
 - Ran the offline fixture from preparation through paired evaluation. Both arms completed exactly two passes through the fixture with the expected protein and residue counts. Global and long-range distance values and gradients agreed with explicit pair-by-pair references, including separation exactly 24. Logged joint totals equalled the arithmetic mean of the four components. A resumed CPU run was bitwise identical to uninterrupted training. The fixture verifies code paths and supplies no scientific comparison.
+- Loaded all seven checksum-pinned external source files. On a partial one-shard sample of 19,052 real training candidates, the external overlap screen excluded 83 MMseqs2 matches (zero exact full-chain matches). The published EC sequence baseline returned a qualifying alignment for 353 of 391 canonical New-392 queries.
+- Tested the adaptive selector and all four external evaluations with two CPU fixture encoders. Both arms traversed the same frozen production rows; the fixture calibrated with synthetic rates, and its correlations and classification metrics are software checks only.
 - A complete 5M/15M build, publisher-wide geometry coverage, GPU throughput, actual Slurm scheduling and biological performance remain to be measured on the production setup.

@@ -8,123 +8,153 @@ Does a protein language model learn more about structure when it has to predict 
 
 **What counts as equal training?** The recipe below gives each arm one complete pass over the same training split. Every retained protein appears exactly once per arm, with the same crop, batch order and amino-acid mask. Slurm time limits govern checkpointing. The two jobs may use different GPU-hours. The allocation is 1,000 H100-hours, with ceilings of 400 per training arm and 200 shared across calibration, evaluation and recovery. [Experiment design, alternative datasets and original repo review](EXPERIMENT.md)
 
-## 1. Get the code and prepare the cohort on CPU
+## 1. Prepare the external tests and candidate pool on CPU
 
-On a workstation or cluster CPU node, use Python 3.12, curl and local SSD space. For 5M proteins, allow roughly 200 GB or more while the 63.8 GB archive, extracted database, join scratch and final tracks coexist. At a mean retained length of 220 and complete matching, the final AA/3Di and Cα tracks together use about 8.8 GB before indexes. Allow extra space if you increase the cohort.
+Use Python 3.12, curl, a recent MMseqs2 on PATH, and a shared project directory or a workstation SSD. Start with roughly 250–300 GB free for a 15M pool and plan additional temporary space for the MMseqs2 search. Local disk use depends on the selected cohort and search settings. Coordinate preparation uses previously predicted structures. Sequence-similarity screening uses CPU and does not build MSAs.
 
 ```bash
 git clone https://github.com/MichelNivard/RichPLM-Pilot.git
 cd RichPLM-Pilot
 python3.12 -m venv .venv-prep
 source .venv-prep/bin/activate
-python -m pip install -r requirements-prep.txt
-python prepare.py work --cap 5000000
+python -m pip install -r requirements-prep.txt -r requirements-external.txt
+mmseqs version
+
+work=$PWD/work
+catalog=$work/benchmarks
+pool=$work/pool-15000000
+screen=$work/screen
+cal=$work/calibration-pack
+runs=$PWD/runs/adaptive
+mkdir -p "$runs"
+python benchmarks.py "$work/downloads" "$catalog"
+python prepare.py "$work" --cap 15000000 --tokens-only --screen-fasta
+python screen.py "$pool" "$catalog" "$screen" --threads 8
+python external.py sequence-baseline "$catalog" "$runs/ec-sequence.json" --threads 8
 ```
 
-The cap includes the published validation and test splits. Filtering and deduplication determine the final training count. At most one contiguous crop of up to 512 residues is kept per protein. The maximum supported cap is 15,000,000.
+The catalog pins seven input files by checksum. The pool samples across all ProstT5 training shards, deduplicates full chains and preserves the published validation and test splits. Its 15M staging cap includes those holdouts. External test proteins from all four evaluations are reserved together. The screen removes exact full-chain matches and MMseqs2 hits with ≥30% identity covering ≥80% of both chains. Its manifest records excluded counts. Short shared domains can escape this whole-chain screen. Reference proteins used to fit a downstream probe are a separate set from the external test proteins.
 
-## 2. Check how many proteins have usable coordinates
-
-The default tries **every source structure in every split**. It matches by full amino-acid sequence, applies the same crop to all tracks, and keeps coordinates when at least two residues have finite Cα positions and pLDDT ≥70. A protein without usable coordinates still contributes to masked-AA and 3Di training. Read the actual counts before booking GPUs.
+## 2. Build a representative calibration sample and attach coordinates
 
 ```bash
-pack=work/pack-5000000
-geo=work/geometry-5000000-1-v2
-python - "$pack" "$geo" <<'PY'
-import json, sys
-from pathlib import Path
-pack, geo = [json.loads((Path(p) / "manifest.json").read_text()) for p in sys.argv[1:]]
-for split, counts in pack["splits"].items():
-    c = geo["coverage"][split]
-    print(f"{split}: {counts['rows']:,} proteins, {counts['tokens']:,} residues, "
-          f"{c['with_coordinates']:,} proteins with coordinates ({c['fraction']:.1%})")
-PY
+python cohort.py "$pool" "$screen" "$cal" --calibration-size 100000
+python prepare.py "$work" --pack "$cal"
+calgeo=$work/geometry-calibration-pack-1-v2
 ```
 
-**Proteins and pairs are separate choices.** The default global loss uses every distinct pair of confident residues within each retained crop. A fully confident 220-residue crop contributes 24,090 pairs to the global term and 19,306 of those pairs to the long-range term. Each distance term averages within each eligible protein, then across eligible proteins. A term with no eligible pairs in a batch contributes zero. We store three coordinates per residue and compute the distances when a batch is used. The optional `--keep-train 0.2` samples 20% of source training **structures** during preparation. The optional `--distance-mode sampled` in the trainer samples **pairs** within crops. Both defaults use all eligible data.
+This chooses the first 100,000 eligible proteins in a seeded random ordering of the pool. Training uses at most one fixed 512-residue crop per protein. The CPU join tries every source structure, matches full sequence identity and keeps finite Cα positions with pLDDT ≥70. Only selected matches need coordinate decoding. A crop with two confident residues can contribute geometry. Unmatched proteins still contribute AA and 3Di labels. The geometry manifest reports matched proteins in each split. The archive, extracted coordinate database and candidate token pack are reused when preparing the production cohort.
 
-Rerun the same preparation command after an interruption. It reuses the downloaded archive and finished token pack, and resumes the coordinate scan at its last saved offset. If you already built the older 20% dataset, use the same `work` directory. The new full-coverage geometry gets its own directory. Keep the local `identity.sqlite` for coordinate joins.
+## 3. Measure throughput on the H100s
 
-## 3. Move the finished data and install the training environment
-
-If preparation and training share a filesystem, continue in the same checkout and skip the transfer. Otherwise, run the following from the workstation checkout. Replace the server and project path with your account and a directory visible from the compute nodes. Use a fresh project directory for this deployment.
+On the cluster, load the site's CUDA-enabled PyTorch 2.5–2.x module or environment, then create the training venv with that Python. The commands below assume preparation and training share the same project directory. Workstation transfer instructions follow step 4.
 
 ```bash
-server=YOUR_USER@YOUR_CLUSTER
-project=/path/to/shared/RichPLM-Pilot
-ssh "$server" "mkdir -p '$project/work'"
-git archive HEAD | ssh "$server" "tar -x -C '$project'"
-rsync -a --partial --exclude=identity.sqlite "$pack" "$geo" "$server:$project/work/"
-```
-
-On the server, change into the project directory and activate the site's CUDA-enabled PyTorch environment. Create the venv with its Python. The trainer needs PyTorch 2.5–2.x and NumPy. Keep the same environment active for all submissions.
-
-```bash
-cd /path/to/shared/RichPLM-Pilot
 python -m venv --system-site-packages .venv
 source .venv/bin/activate
-python -m pip install -r requirements-train.txt
-```
-
-For an optional offline CPU check, install both requirements files into one environment and run `python smoke.py`. It tests two complete passes, both distance losses and their gradients, equal component weights, checkpoint/resume and evaluation.
-
-## 4. Calibrate on the actual H100s
-
-Run from the server project directory. Set the account to your allocation and choose a fresh run directory. The supplied Slurm script requests one GPU on Anvil's AI partition. At another site, edit the partition and GPU resource lines in `anvil.sbatch` first.
-
-```bash
+python -m pip install -r requirements-train.txt -r requirements-external.txt
 account=YOUR_SLURM_ACCOUNT
-pack=work/pack-5000000
-geo=work/geometry-5000000-1-v2
-runs=runs/5m-four-losses-one-pass
 export PADDED_TOKENS=8192 DISTANCE_MODE=full TRAIN_PASSES=1
-bash submit.sh calibrate "$account" "$pack" "$geo" "$runs"
+bash submit.sh calibrate "$account" "$cal" "$calgeo" "$runs"
 squeue -u "$USER"
 ```
 
-After **both** calibration jobs finish, run the planner. Calibration uses separate checkpoints. Production starts both models from scratch.
+The pair requests up to **20 H100-hours** in total. Each arm gets one 10-hour reservation and checkpoints after 580 minutes of active time. Calibration uses the production architecture, batch shapes, data loader and distance objectives. Both completed jobs write a small `calibration.json` and `steps.jsonl`. Production initializes afresh. Set the GPU resources and partition in both Slurm scripts if using another site.
+
+**Why one H100 per arm on Anvil?** Each AI node has four 80 GB H100s. Purdue documents shared GPU nodes and gives an `ai` example requesting one GPU. Both pilot scripts use `--partition=ai --nodes=1 --gpus-per-node=1`, six CPU cores and 48 GB of host RAM. This fits Purdue's one-GPU-hour accounting tier. A ten-hour calibration job on one GPU uses approximately ten Anvil AI service units. The two arms can run concurrently wherever Slurm places them. [ACCESS Anvil AI resource](https://support.access-ci.org/documentation/resources/anvil-ai) · [Purdue Anvil SU accounting](https://docs.rcac.purdue.edu/userguides/anvil/jobs/#gpu-nodes) · [Purdue one-GPU Slurm example](https://rcac-docs.s3-hosted.rcac.purdue.edu/assets/pdfs/lifesciences/RCAC-slurm-quick-reference.pdf)
+
+Use the first calibration job ID printed by `sbatch` to check the allocated resources and elapsed time. The allocation row should show `gres/gpu=1` under `AllocTRES`. `mybalance` reports the allocation balance.
 
 ```bash
-python budget.py "$pack" --passes "$TRAIN_PASSES" --calibration "$runs/calibrate"
+sacct -X -j JOBID --format=JobID,Account,Partition,State,Elapsed,ReqTRES%60,AllocTRES%60
+mybalance
 ```
 
-Read `common_tokens`, `protein_presentations_per_arm` and `hours_by_arm`. The time estimates include 10% headroom. The fixed-pass target comes directly from the training manifest. If either estimate exceeds 400 hours, choose a smaller common cohort and recalibrate both arms in a fresh run directory before production. If trying 15M, prepare and measure that pack first.
+## 4. Freeze the largest shared one-pass cohort that the measured rates support
 
-## 5. Train both arms to completion
-
-In the same shell, with the settings from step 4, submit the pair once.
+Run this on the preparation machine after both calibration jobs complete.
 
 ```bash
-TRAIN_PASSES=1 bash submit.sh train "$account" "$pack" "$geo" "$runs"
+source .venv-prep/bin/activate
+pack=$work/production-pack
+geo=$work/geometry-production-pack-1-v2
+python cohort.py "$pool" "$screen" "$pack" --calibration "$runs/calibrate"
+python prepare.py "$work" --pack "$pack"
+python - "$pack" "$geo" <<'PYCODE'
+import json, sys
+from pathlib import Path
+pack, geo = [json.loads((Path(p) / "manifest.json").read_text()) for p in sys.argv[1:]]
+print("Frozen training split", pack["splits"]["train"])
+print("Selection and calibration", pack["selection"])
+print("Actual coordinate coverage", geo["coverage"])
+PYCODE
 ```
 
-Each arm runs a serial Slurm array of up to 33 × 12 hours on one H100. An array task saves `latest.pt` before its wall limit and the next task resumes. The trainer writes `final.pt` only after reaching the target. Subsequent tasks exit immediately. Check job logs under `$runs` and actual billed time with `sacct`. If an array exhausts its time before completing, its checkpoint represents an unfinished arm. Both final checkpoints are required for comparison.
+The residue budget is `floor(400 × 3600 × 0.90 × slower_arm_residues_per_second)`. The rates combine logged interval times after warm-up. Selection takes the longest prefix of the seeded protein order whose **actual total cropped length** fits the budget and the 15M ceiling. This maximizes the one-pass cohort along a prespecified random ordering without favouring short proteins. The manifest records both rates and the exact selected rows, protein count, residue count and input hashes. At mean retained length 220, 1,000 residues/s permits about 5.9M proteins; 2,000 permits about 11.8M; around 2,550 reaches the 15M ceiling if enough eligible proteins are available. These are illustrative rates. Use a fresh output directory for a new selection.
 
-For a direct launch without Slurm, compute the target once and pass it to both trainers.
+**Preparing on a workstation.** Use the same code revision on both machines. Transfer the calibration pack and geometry before step 3. Return only the two completion records and logs to the workstation. Transfer the finished production pack, geometry, external catalog and EC baseline before step 5. The training server needs neither the candidate FASTA nor the original coordinate archive. Example commands from the workstation, after replacing the destination:
 
 ```bash
-tokens=$(python budget.py "$pack" --passes 1 --token-value)
-python train.py "$pack" "$runs/train/mlm" --arm mlm --geometry "$geo" --tokens "$tokens"
-python train.py "$pack" "$runs/train/joint" --arm joint --geometry "$geo" --tokens "$tokens" --distance-mode full
+server=USER@CLUSTER
+project=/path/to/shared/RichPLM-Pilot
+ssh "$server" "mkdir -p '$project/work' '$project/runs/adaptive'"
+git archive HEAD | ssh "$server" "tar -x -C '$project'"
+rsync -a --partial --exclude=identity.sqlite "$cal" "$calgeo" "$server:$project/work/"
+# After calibration on the server:
+rsync -a --include='*/' --include=calibration.json --include=steps.jsonl --exclude='*' "$server:$project/runs/adaptive/calibrate/" "$runs/calibrate/"
+# After step 4 on the workstation:
+rsync -a --partial --exclude=identity.sqlite "$pack" "$geo" "$catalog" "$server:$project/work/"
+rsync -a "$runs/ec-sequence.json" "$server:$project/runs/adaptive/"
 ```
 
-Use a fresh run directory for this four-loss experiment. An older checkpoint resumes with its original objective. The joint training log records all four losses, their mean and eligible pair counts. The launcher defaults to one whole pass. For earlier budget-sized experiments, set `TRAIN_PASSES=auto` to select the original planner, which uses the slower measured rate to choose a common residue target and can end partway through a pass.
+In a new server shell, set `work=$PWD/work`, `cal=$work/calibration-pack`, `calgeo=$work/geometry-calibration-pack-1-v2`, `pack=$work/production-pack`, `geo=$work/geometry-production-pack-1-v2`, `catalog=$work/benchmarks` and `runs=$PWD/runs/adaptive` from the project root.
 
-## 6. Compare validation, then test
+## 5. Train and evaluate the matched arms
 
 ```bash
+source .venv/bin/activate
+export PADDED_TOKENS=8192 DISTANCE_MODE=full TRAIN_PASSES=1
+bash submit.sh train "$account" "$pack" "$geo" "$runs"
+# Once both final checkpoints exist:
 bash submit.sh valid "$account" "$pack" "$geo" "$runs"
-# Once both validation jobs finish:
+# After both validation jobs finish:
 python compare.py "$runs/valid/mlm" "$runs/valid/joint"
-
-# After fixing the analysis, submit test and wait for both jobs:
+# Once the analysis is fixed:
 bash submit.sh test "$account" "$pack" "$geo" "$runs"
-# Once both test jobs finish:
+# After both test jobs finish:
 python compare.py "$runs/test/mlm" "$runs/test/joint"
 ```
 
-The comparison checks the training stream and final position, and prints the matched protein and residue counts. For one pass these should equal the training counts in step 2. The primary outcome is the paired difference in long-range contact precision at L/5. Both frozen encoders receive identically trained structural probes. The report also gives 3Di accuracy, masked-AA negative log likelihood and paired 95% bootstrap intervals.
+Each arm gets a serial Slurm array of up to 33 × 12 hours on one H100. Tasks resume from `latest.pt` and finish when `final.pt` exists. The training comparison checks the final positions and prints matched protein and residue counts. Each should match the production manifest. The primary internal readout is the paired difference in long-range contact precision at L/5. Check billed hours with `sacct` before any additional submission.
+
+## 6. Run external validation
+
+With both final checkpoints and the CPU sequence baseline in place, submit the eight arm/task combinations from the project root. Each requests up to eight hours. At most two run concurrently. All four tasks fit within the 120-hour evaluation envelope at the initial requested wall times, including the four eight-hour internal validation/test reservations. Use site accounting before resubmitting interrupted tasks.
+
+```bash
+export CATALOG="$catalog" PACK="$pack" RUNS="$runs"
+sbatch -A "$account" --output="$runs/external-%A_%a.log" external.sbatch
+# After both jobs for each task finish:
+for task in dms ec loc tape; do
+    python external.py compare "$task" "$runs/external/$task/mlm" "$runs/external/$task/joint" > "$runs/external/$task/paired.json"
+done
+```
+
+| Task | Readout |
+|---|---|
+| ProteinGym single substitutions | Within-assay Spearman correlation with experimental measurements. Aggregate by protein within functional category, then average categories. Paired intervals resample proteins. Report full context, one-window and multi-window cases separately, plus full-context activity assays. |
+| CLEAN New-392 enzyme function | Cosine nearest reference in frozen embedding space. Score shared exact EC and three-level EC labels and compare to the closest aligned sequence. Report by closest-reference identity and length. |
+| DeepLoc 2.0 localization | Fit eight prespecified one-vs-rest logistic classifiers on the published training set and score the shared HPA compartments by macro and class-specific average precision. |
+| TAPE remote homology | Rank training fold centroids by cosine similarity. Report top-1 and top-5 fold accuracy separately for the family, superfamily and fold holdouts. |
+
+**ProteinGym coverage.** The catalog audits all 217 published substitution assays and all 696,311 measured single substitutions. Its scoring panel contains 145 human, other eukaryotic and selected microbial assays. It excludes viral, selected host-interaction and other out-of-panel assays. The full-context panel contains 113 assays and 271,730 measurements, including 23 activity assays. Another 20 assays use a single window covering all assayed sites, and 12 use multiple windows. Both arms use identical wild-type context. Each masked position is evaluated once per sequence/window within an arm and supplies all measured alternatives. The saved results are aggregate assay correlations. `assays.tsv` gives the eligibility decision and length for every assay.
+
+**Embedding coverage.** Training and test proteins with noncanonical residues are counted separately in the catalog manifest. The canonical EC test set has 391 proteins, the HPA test set has 1,717, and TAPE has 718 fold-holdout examples. Exact copies of a task's test sequences are removed from its labelled reference set. Longer proteins are tiled with overlapping context and each residue is counted once when pooling. Full-context and windowed results are reported separately. Embeddings are cached by checkpoint and catalog. Completed blocks survive interruption. H100 inference uses bfloat16 weights, and CPU inference uses float32. These readouts measure transfer to held-out labels. A gain in experimental stability can still reflect better learned structure.
+
+**Offline checks.** With both requirement sets, `requirements-external.txt` and MMseqs2 installed, run `python smoke.py` and `python smoke_external.py`. The latter uses a small fixture and explicitly simulated throughput to exercise holdout screening, cohort sizing and all four comparisons.
 
 ## Data attribution
 
 Cite ProstT5, Foldseek, Foldcomp and AlphaFold DB. The paired-token data card lists MIT and the coordinate deposit lists CC BY 4.0. [Paired records](https://huggingface.co/datasets/Rostlab/ProstT5Dataset/tree/a35fbb7dc26c2e00225098b55153044d76ebff4e) · [Coordinate deposit](https://zenodo.org/records/14361626) · [Foldcomp](https://github.com/steineggerlab/foldcomp) · [Purdue Anvil AI](https://support.access-ci.org/documentation/resources/anvil-ai)
+
+External evaluations use [ProteinGym v1.3](https://zenodo.org/records/15293562), [CLEAN](https://github.com/tttianhao/CLEAN), [DeepLoc 2.0](https://services.healthtech.dtu.dk/services/DeepLoc-2.0/) and [TAPE](https://github.com/songlab-cal/tape). The pipeline downloads data from their publishers and records digests. Cite the corresponding datasets when reporting results.

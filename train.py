@@ -51,6 +51,9 @@ def main():
         help="wallclock per invocation, save then exit",
     )
     parser.add_argument("--chunk-steps", type=int, default=0)
+    parser.add_argument(
+        "--calibration", action="store_true", help="write a completed throughput record"
+    )
     args = parser.parse_args()
     if args.arm == "joint" and not args.geometry:
         parser.error("joint requires a completed geometry pack")
@@ -65,6 +68,22 @@ def main():
     model = ProteinTransformer(preset).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=0.01, fused=use_cuda)
     data = Corpus(args.pack, "train", args.geometry)
+    manifest = json.loads((args.pack / "manifest.json").read_text())
+    selection = manifest.get("selection", {})
+    if selection.get("kind") == "production" and not args.calibration:
+        expected = selection["settings"]
+        if (
+            args.tokens != manifest["splits"]["train"]["tokens"]
+            or args.padded_tokens != expected["batch"]
+            or args.distance_mode == "sampled"
+            or args.tiny
+            or expected["loss_version"] != LOSS_VERSION
+        ):
+            parser.error(
+                "production requires its calibrated batch, full-size model, full geometry and one complete pass"
+            )
+        if use_cuda and torch.cuda.get_device_name(device) != expected["gpu"]:
+            parser.error("production GPU model differs from calibration")
     if args.arm == "joint" and not (data.ptr >= 0).any():
         raise ValueError("no coordinate coverage; inspect the join before training")
     signature = dict(
@@ -192,6 +211,23 @@ def main():
             if step % args.save_every == 0 or end_chunk or tokens >= args.tokens:
                 save()
             if end_chunk or tokens >= args.tokens:
+                if args.calibration:
+                    report = dict(
+                        arm=args.arm,
+                        device=device.type,
+                        gpu=torch.cuda.get_device_name(device) if use_cuda else "CPU",
+                        tiny=args.tiny,
+                        batch=args.padded_tokens,
+                        loss_version=signature["loss_version"],
+                        distance_mode=distance_mode,
+                        pack=signature["pack"],
+                        geo=signature["geo"],
+                        cohort_source=selection.get("source"),
+                        elapsed_seconds=time.monotonic() - started,
+                    )
+                    temp = args.run / "calibration.part"
+                    temp.write_text(json.dumps(report, indent=2))
+                    temp.replace(args.run / "calibration.json")
                 return
         epoch, cursor = epoch + 1, 0
 

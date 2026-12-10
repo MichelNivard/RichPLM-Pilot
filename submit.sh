@@ -13,7 +13,7 @@ PYTHON="$(command -v python)"
 export MODE PACK GEO RUNS KIT PYTHON
 for f in "$PACK/manifest.json" "$GEO/manifest.json"; do test -r "$f"; done
 case "$MODE" in
-    calibrate) opts=(--time=01:00:00); export TOKENS=1000000000000 CHUNK_MINUTES=50 ;;
+    calibrate) opts=(--time=10:00:00); export TOKENS=1000000000000 CHUNK_MINUTES=580 ;;
     train) opts=(--time=12:00:00 --array=1-33%1)
            target=(--passes "${TRAIN_PASSES:-1}")
            if [[ "${TRAIN_PASSES:-1}" == auto ]]; then target=(--calibration "$RUNS/calibrate"); fi

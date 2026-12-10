@@ -1,0 +1,265 @@
+"""Offline regression for holdout screening, cohort sizing and all four external evaluations."""
+
+import csv
+import json
+import math
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+from benchmarks import AA, LOC
+from fetch import sha256
+from smoke import fixture
+from variant_eval import context_start
+
+HERE = Path(__file__).resolve().parent
+
+
+def run(*args, stdout=None):
+    subprocess.run(
+        [sys.executable, HERE / (args[0] + ".py"), *map(str, args[1:])],
+        check=True,
+        stdout=stdout,
+        env={
+            **os.environ,
+            "OPENBLAS_NUM_THREADS": "1",
+            "OMP_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+        },
+    )
+
+
+def fixture_catalog(root, exact, near):
+    rng = np.random.default_rng(42)
+
+    def seq(n):
+        return "".join(rng.choice(list(AA), n))
+
+    held = {exact, near}
+    rows = []
+    variants = []
+    assays = []
+
+    def add(task, split, ident, s, label, group=""):
+        rows.append((task, split, ident, s, label, group))
+        if split.startswith("test"):
+            held.add(s)
+
+    for i, (length, ctx, pos) in enumerate(
+        [
+            (47, "full", [1, 7, 9]),
+            (535, "one_window", [360, 425, 500]),
+            (800, "multi_window", [1, 320, 799]),
+        ]
+    ):
+        s = seq(length)
+        name = str(i)
+        add("dms", "test", name, s, "Activity", name)
+        assays.append((name, name, "Activity", length, ctx, min(pos), max(pos), 6, 1))
+        for p in pos:
+            for j in (1, 2):
+                variants.append((name, p, AA[(AA.index(s[p - 1]) + j) % 20], 0.14 * p + j))
+    ec1 = seq(80)
+    ec2 = seq(85)
+    for name, s, label in (("r1", ec1, "1.2.3.4"), ("r2", ec2, "2.2.2.2")):
+        add("ec", "train", name, s, label)
+    add("ec", "test", "q1", ec1[:-2] + "AA", "1.2.3.4")
+    add("ec", "test", "q2", seq(525), "2.2.2.2")
+    for j in range(12):
+        add(
+            "loc",
+            "train",
+            str(j),
+            seq(50 + j),
+            ";".join(k for i, k in enumerate(LOC) if (j + i) % 2),
+            "0",
+        )
+    for j in range(6):
+        add(
+            "loc",
+            "test",
+            str(j),
+            seq(52 + j),
+            ";".join(k for i, k in enumerate(LOC) if (j + i) % 2),
+        )
+    for j in range(6):
+        add("tape", "train", str(j), seq(36 + j), str(j))
+    for j, s in enumerate((exact, near)):
+        add("tape", "test_fold_holdout", str(j), s, str(j))
+    root.mkdir()
+    for name, header, data in (
+        ("proteins.tsv", "task split id sequence label group", rows),
+        ("assays.tsv", "assay protein category length context first last singles in_panel", assays),
+        ("variants.tsv", "assay position alternate score", variants),
+    ):
+        with (root / name).open("w") as f:
+            w = csv.writer(f, delimiter="\t")
+            w.writerow(header.split())
+            w.writerows(data)
+    with (root / "holdout.fasta").open("w") as f:
+        for i, s in enumerate(sorted(held)):
+            f.write(f">{i}\n{s}\n")
+    (root / "manifest.json").write_text(
+        json.dumps({"files": {f.name: sha256(f) for f in root.iterdir()}})
+    )
+
+
+def main():
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t)
+        fixture(root)
+        pool = root / "pool"
+        screen = root / "screen"
+        catalog = root / "catalog"
+        run("pack", root / "parquet", pool, "--cap", 1000, "--partial-source", "--screen-fasta")
+        seqs = (pool / "train.fasta").read_text().splitlines()[1::2]
+        near = seqs[1][:-1] + ("C" if seqs[1][-1] == "A" else "A")
+        fixture_catalog(catalog, seqs[0], near)
+        run("screen", pool, catalog, screen, "--threads", 1)
+        blocked = np.load(screen / "blocked.npy")
+        assert 0 in blocked and 1 in blocked
+        cal = root / "cal"
+        run("cohort", pool, screen, cal, "--calibration-size", 23)
+        source = json.loads((cal / "manifest.json").read_text())["selection"]["source"]
+        geo = root / "geo"
+        run(
+            "geometry",
+            cal,
+            geo,
+            "--train-db",
+            root / "train",
+            "--valid-db",
+            root / "valid",
+            "--test-db",
+            root / "test",
+        )
+        cal_logs = root / "logs"
+        # Synthetic rates exercise planning only. No H100 performance is inferred from this test.
+        for arm, rate in (("mlm", 1.5), ("joint", 1.0)):
+            d = cal_logs / arm
+            d.mkdir(parents=True)
+            (d / "calibration.json").write_text(
+                json.dumps(
+                    dict(
+                        arm=arm,
+                        tiny=False,
+                        device="cuda",
+                        cohort_source=source,
+                        pack=sha256(cal / "manifest.json"),
+                        geo=sha256(geo / "manifest.json"),
+                        batch=512,
+                        loss_version=2,
+                        gpu="fixture",
+                        distance_mode="full",
+                    )
+                )
+            )
+            (d / "steps.jsonl").write_text(
+                "".join(json.dumps(dict(tokens=i * 100, tokens_s=rate)) + "\n" for i in range(1, 8))
+            )
+        prod = root / "prod"
+        run(
+            "cohort",
+            pool,
+            screen,
+            prod,
+            "--calibration",
+            cal_logs,
+            "--hours-per-arm",
+            0.25,
+            "--efficiency",
+            1,
+        )
+        manifest = json.loads((prod / "manifest.json").read_text())
+        tr = manifest["splits"]["train"]
+        selected = np.fromfile(prod / "source_rows.bin", dtype="<i4")
+        offs = np.fromfile(pool / "train/offsets.bin", dtype="<i8")
+        order = np.setdiff1d(np.arange(len(offs) - 1, dtype=np.int32), blocked)
+        np.random.default_rng(7).shuffle(order)
+        np.testing.assert_array_equal(selected, np.sort(order[: len(selected)]))
+        assert tr["tokens"] <= 900 < tr["tokens"] + np.diff(offs)[order[len(selected)]]
+        assert tr["tokens"] == int(np.diff(offs)[selected].sum()) and tr["rows"] == len(selected)
+        assert not set(selected) & set(blocked) and source == manifest["selection"]["source"]
+        from batches import Corpus
+
+        prod_geo = root / "prod-geo"
+        run(
+            "geometry",
+            prod,
+            prod_geo,
+            "--train-db",
+            root / "train",
+            "--valid-db",
+            root / "valid",
+            "--test-db",
+            root / "test",
+        )
+        for _arm in ("mlm", "joint"):
+            production = Corpus(prod, "train", prod_geo)
+            visited = np.concatenate(list(production.batches(7, 0, 512)))
+            np.testing.assert_array_equal(np.sort(visited), np.arange(tr["rows"]))
+            assert production.length[visited].sum() == tr["tokens"]
+            original = Corpus(pool, "train")
+            for i, j in enumerate(selected):
+                np.testing.assert_array_equal(
+                    production.aa[production.off[i] : production.off[i + 1]],
+                    original.aa[original.off[j] : original.off[j + 1]],
+                )
+        run("external", "sequence-baseline", catalog, root / "ec.json", "--threads", 1)
+        count = json.loads((cal / "manifest.json").read_text())["splits"]["train"]["tokens"]
+        for arm in ("mlm", "joint"):
+            run(
+                "train",
+                cal,
+                root / arm,
+                "--arm",
+                arm,
+                "--geometry",
+                geo,
+                "--tokens",
+                count,
+                "--padded-tokens",
+                512,
+                "--device",
+                "cpu",
+                "--tiny",
+            )
+            for task in ("ec", "dms", "loc", "tape"):
+                run(
+                    "external",
+                    "score",
+                    task,
+                    catalog,
+                    cal,
+                    root / arm / "final.pt",
+                    root / task / arm,
+                    "--device",
+                    "cpu",
+                    *(["--baseline", root / "ec.json"] if task == "ec" else []),
+                )
+        for task in ("ec", "dms", "loc", "tape"):
+            out = root / (task + ".report")
+            with out.open("w") as f:
+                run(
+                    "external",
+                    "compare",
+                    task,
+                    root / task / "mlm",
+                    root / task / "joint",
+                    stdout=f,
+                )
+            assert json.loads(out.read_text())
+        d = json.loads((root / "dms.report").read_text())
+        assert set(d) == {"full", "one_window", "multi_window", "full_activity"}
+        assert all(math.isfinite(r["difference"]) for r in d.values())
+        assert context_start(800, 798, 0, 798) == 288
+        print(
+            "PASS: real CPU homology search, exact residue budget, frozen cohorts, four paired evaluations and long-sequence windows"
+        )
+
+
+if __name__ == "__main__":
+    main()

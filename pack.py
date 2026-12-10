@@ -12,6 +12,7 @@ import pyarrow.parquet as pq
 from fetch import REV, sha256
 
 AA = "ACDEFGHIKLMNPQRSTVWY"
+AA_LETTERS = bytes.maketrans(bytes(range(len(AA))), AA.encode())
 PROST = "ALGV SREDTIPKFQN YMHWC".replace(" ", "")
 AA_IDS = np.full(256, 255, np.uint8)
 SS_IDS = AA_IDS.copy()
@@ -44,6 +45,11 @@ def main():
     p.add_argument("out", type=Path)
     p.add_argument("--cap", type=int, default=5_000_000, help="includes validation and test")
     p.add_argument("--seed", type=int, default=7)
+    p.add_argument(
+        "--screen-fasta",
+        action="store_true",
+        help="write full-length training chains for external holdout screening",
+    )
     p.add_argument(
         "--partial-source",
         action="store_true",
@@ -96,6 +102,11 @@ def main():
                 (dest / "ss.bin").open("wb") as ss,
                 (dest / "offsets.bin").open("wb") as offsets,
             ):
+                fasta = (
+                    (root / "train.fasta").open("wb")
+                    if args.screen_fasta and split == "train"
+                    else None
+                )
                 offsets.write((0).to_bytes(8, "little"))
                 for f in fs:
                     report["input_sha256"][f.name] = sha256(f)
@@ -117,6 +128,10 @@ def main():
                         if not inserted:
                             dup += 1
                             continue
+                        if fasta:
+                            fasta.write(
+                                f">{n}\n".encode() + a.tobytes().translate(AA_LETTERS) + b"\n"
+                            )
                         aa.write(a[start : start + length].tobytes())
                         ss.write(s[start : start + length].tobytes())
                         offset += length
@@ -124,6 +139,9 @@ def main():
                         cropped += len(a) > length
                         n += 1
                     db.commit()
+                if fasta:
+                    fasta.close()
+                    report["train_fasta_sha256"] = sha256(root / "train.fasta")
             if n == 0:
                 raise ValueError(f"empty {split}")
             report["splits"][split] = dict(
