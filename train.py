@@ -1,6 +1,7 @@
 """Train one matched arm on one node. Resume at an exact minibatch boundary."""
 
 import argparse
+from bisect import bisect_right
 import json
 import math
 import os
@@ -15,6 +16,7 @@ from batches import Corpus
 from fetch import sha256
 from model import Preset, ProteinTransformer
 from objectives import LOSS_VERSION, step_loss
+from validation import PERCENT, ValidationCurve
 
 
 def atomic_save(payload, path):
@@ -178,6 +180,18 @@ def main():
         if tokens >= args.tokens:
             atomic_save(base, args.run / "final.pt")
 
+    curve = None
+    marks = []
+    if not args.calibration:
+        marks = sorted({(args.tokens * percent + 99) // 100 for percent in PERCENT})
+        if rank == 0:
+            curve = ValidationCurve(Corpus(args.pack, "valid"), device, args.run, signature, step)
+            # Old checkpoints can supply their current point. Lost history stays missing.
+            if step == 0 or not curve.points or tokens >= args.tokens:
+                curve.record(model, step, tokens, proteins)
+        if world > 1:
+            dist.barrier()
+
     if tokens >= args.tokens:
         if not (args.run / "final.pt").exists():
             save()
@@ -229,6 +243,11 @@ def main():
                 proteins + len(rows),
                 index + 1,
             )
+            if marks and bisect_right(marks, tokens - n) < bisect_right(marks, tokens):
+                if rank == 0:
+                    curve.record(model, step, tokens, proteins)
+                if world > 1:
+                    dist.barrier()
             if step % args.log_every == 0 or step == 1:
                 if use_cuda:
                     torch.cuda.synchronize(device)

@@ -10,6 +10,8 @@ Does a protein language model learn more about structure when it has to predict 
 
 **What counts as equal training?** The recipe below gives each arm one complete pass over the same training split. Every retained protein appears exactly once per arm, with the same crop, batch order and amino-acid mask. Slurm time limits govern checkpointing. The two jobs may use different GPU-hours. The allocation is 1,000 H100-hours, with ceilings of 400 per training arm and 200 shared across calibration, evaluation and recovery. [Experiment design, alternative datasets and original repo review](EXPERIMENT.md)
 
+**Outputs for an allocation request.** The pipeline produces a held-out masked-AA learning curve for both models, a paired table of external benchmark scores and an optional training GPU-hour table. Step 7 builds the figures and the report on CPU.
+
 ## 1. Prepare the external tests and candidate pool on CPU
 
 Use Python 3.12, curl, a recent MMseqs2 on PATH, and a shared project directory or a workstation SSD. Start with roughly 250–300 GB free for a 15M pool and plan additional temporary space for the MMseqs2 search. Local disk use depends on the selected cohort and search settings. Coordinate preparation uses previously predicted structures. Sequence-similarity screening uses CPU and does not build MSAs.
@@ -110,7 +112,7 @@ python cohort.py "$pool" "$screen" "$pack" --calibration "$runs/calibrate" \
 
 The planner accounts for each queue entry and can reduce the cohort equally for both arms if the deadline binds. Use `--chunk-hours 24` if shorter requests get better backfill on your allocation. The launcher reads the chosen segment length and GPU count from the manifest. For a sensitivity analysis use a fresh output directory for each candidate plan.
 
-**Preparing on a workstation.** Use the same code revision on both machines. Transfer the calibration pack and geometry before step 3. Return only the two completion records and logs to the workstation. Transfer the finished production pack, geometry, external catalog and EC baseline before step 5. The training server needs neither the candidate FASTA nor the original coordinate archive. Example commands from the workstation, after replacing the destination:
+**Preparing on a workstation.** Use the same code revision on both machines. Transfer the calibration pack and geometry before step 3. Return the calibration layout list and each job’s completion record and throughput log to the workstation. Transfer the finished production pack, geometry, external catalog and EC baseline before step 5. The training server needs neither the candidate FASTA nor the original coordinate archive. Example commands from the workstation, after replacing the destination:
 
 ```bash
 server=USER@CLUSTER
@@ -147,7 +149,7 @@ The launcher submits separate checkpoint chains for the two arms. Within an arm,
 
 On two or four GPUs, PyTorch distributes complete proteins from one logical minibatch across processes on one node. Each optimizer step uses the original global batch, mask and learning-rate schedule. The gradients for each loss use its global count of labeled residues or eligible proteins. Checkpoints include every rank's random-number state. Internal and external evaluation jobs each request one GPU.
 
-The per-arm file `runs/adaptive/train/ARM/submissions.tsv` lists job IDs, GPU counts and wall minutes. A failed segment blocks its successors. Check its Slurm log, `latest.pt` and billed hours before recovery. If production finishes early you can cancel the remaining pending segments belonging to that arm. Slurm will otherwise start them and the launcher exits immediately. The primary internal readout is the paired difference in long-range contact precision at L/5.
+The per-arm file `runs/adaptive/train/ARM/submissions.tsv` lists job IDs, GPU counts and wall minutes. A failed segment blocks its successors. Check its Slurm log, `latest.pt` and billed hours before recovery. If production finishes early you can cancel the remaining pending segments belonging to that arm. Slurm will otherwise start them and the launcher exits immediately. The allocation report compares the two arms on validation masked-AA loss. The long-range contact probe at L/5 remains the structural endpoint.
 
 ## 6. Run external validation
 
@@ -156,10 +158,7 @@ With both final checkpoints and the CPU sequence baseline in place, submit the e
 ```bash
 export CATALOG="$catalog" PACK="$pack" RUNS="$runs"
 sbatch -A "$account" --output="$runs/external-%A_%a.log" external.sbatch
-# After both jobs for each task finish:
-for task in dms ec loc tape; do
-    python external.py compare "$task" "$runs/external/$task/mlm" "$runs/external/$task/joint" > "$runs/external/$task/paired.json"
-done
+# After all eight jobs finish, run step 7.
 ```
 
 | Task | Readout |
@@ -172,6 +171,36 @@ done
 **ProteinGym coverage.** The catalog audits all 217 published substitution assays and all 696,311 measured single substitutions. Its scoring panel contains 145 human, other eukaryotic and selected microbial assays. It excludes viral, selected host-interaction and other out-of-panel assays. The full-context panel contains 113 assays and 271,730 measurements, including 23 activity assays. Another 20 assays use a single window covering all assayed sites, and 12 use multiple windows. Both arms use identical wild-type context. Each masked position is evaluated once per sequence/window within an arm and supplies all measured alternatives. The saved results are aggregate assay correlations. `assays.tsv` gives the eligibility decision and length for every assay.
 
 **Embedding coverage.** Training and test proteins with noncanonical residues are counted separately in the catalog manifest. The canonical EC test set has 391 proteins, the HPA test set has 1,717, and TAPE has 718 fold-holdout examples. Exact copies of a task's test sequences are removed from its labelled reference set. Longer proteins are tiled with overlapping context and each residue is counted once when pooling. Full-context and windowed results are reported separately. Embeddings are cached by checkpoint and catalog. Completed blocks survive interruption. H100 inference uses bfloat16 weights, and CPU inference uses float32. These readouts measure transfer to held-out labels. A gain in experimental stability can still reflect better learned structure.
+
+## 7. Build the allocation report
+
+During production training, each arm evaluates the entire validation split at initialization, 1%, 2% and every 5% of the planned residue exposure through 100%. Each measurement uses the first completed minibatch at or beyond the threshold and records its actual exposure. Both arms use the same held-out proteins, the same selected residues and the same mask/random/keep substitutions at every point. Only the sequence head runs, in evaluation mode on one GPU. The throughput calibration skips these checks. Checkpoint resumes retain the validation history and discard observations ahead of the restored model.
+
+```bash
+# During training, after both arms have recorded at least one measurement:
+python allocation_report.py "$runs" --curves-only
+# After both arms and all four external evaluations finish:
+python allocation_report.py "$runs"
+```
+
+Open `$runs/allocation-report/report.md`. Its first figure plots validation masked-AA negative log likelihood against the actual number of training residues seen per arm. The second panel shows joint minus sequence-only loss with a pointwise paired 95% interval. A negative value favours joint training. The denominator is all selected validation residues. Protein-level resampling preserves within-chain dependence. With a single training seed the intervals describe held-out protein sampling variability.
+
+| File in `allocation-report/` | Use in the request |
+|---|---|
+| `validation_loss.pdf` and `validation_loss.png` | Vector figure for the proposal and raster copy for slides |
+| `validation_loss.csv` | Both losses, paired difference and interval, training exposures, validation protein and selected-token counts at each point |
+| `external_results.csv` | Both final scores, joint-minus-sequence-only difference, paired interval and scorable counts by benchmark and group |
+| `dms_paired.json`, `ec_paired.json`, `loc_paired.json`, `tape_paired.json` | Full scored-panel breakdown, including localization classes and length/context strata |
+
+The interim report goes to `$runs/allocation-curves/` and includes shared exposures available so far. Curves use validation data only. Training losses in `steps.jsonl` remain useful to diagnose optimization. A completed run from an earlier revision with final `valid/` evaluations can produce the final validation point; historical intermediate weights are needed to reconstruct a trajectory.
+
+To include actual training GPU-hours, export Slurm accounting after the training jobs have ended, including cancelling any unused pending continuation jobs. The report uses elapsed time and allocated GPU count for the job IDs in both training ledgers. Queue waits, calibration and separately submitted evaluation jobs are outside the training totals.
+
+```bash
+ids=$(cut -f1 "$runs/train/mlm/submissions.tsv" "$runs/train/joint/submissions.tsv" | paste -sd, -)
+sacct -XP -j "$ids" --format=JobIDRaw,ElapsedRaw,AllocTRES%180,State > "$runs/training-accounting.psv"
+python allocation_report.py "$runs" --sacct-file "$runs/training-accounting.psv"
+```
 
 **Offline checks.** With both requirement sets, `requirements-external.txt` and MMseqs2 installed, run `python smoke.py`, `python smoke_external.py` and `python smoke_parallel.py`. The external test uses a small fixture and explicitly simulated throughput to exercise holdout screening, cohort sizing and all four comparisons.
 

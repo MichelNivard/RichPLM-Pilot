@@ -10,9 +10,10 @@ import torch
 import torch.nn.functional as F
 from batches import Corpus
 from model import load_checkpoint_model
-from objectives import LONG_RANGE, corrupt, distance_scores, full_distance
+from objectives import LONG_RANGE, distance_scores, full_distance
 from torch import nn
 from protocol import residue_histogram
+from validation import MaskedPanel, SEED
 
 
 class Probe(nn.Module):
@@ -58,19 +59,15 @@ def residue_baseline(pack, train, device):
 
 
 @torch.inference_mode()
-def score(model, probe, data, seed, device, aa_baseline, majority_state):
+def score(model, probe, data, panel, nll_sums, device, aa_baseline, majority_state):
     for row in range(len(data.length)):
         aa, good, ss, xyz = data.get(np.array([row]), True, True, device)
-        gen = torch.Generator(device=device).manual_seed(seed + row)
-        masked, selected = corrupt(aa, good, gen)
-        logits = model(masked, good, return_hidden=False)["aa_logits"]
-        nll = F.cross_entropy(logits[selected], aa[selected], reduction="sum").item()
         hidden = model(aa, good)["hidden"]
         result = dict(
             row=row,
             n=int(good.sum()),
-            masked=int(selected.sum()),
-            nll_sum=nll,
+            masked=int(panel.counts[row]),
+            nll_sum=float(nll_sums[row]),
             ss_majority_accuracy=(ss[good] == majority_state).float().mean().item(),
             ss_aa_only_accuracy=(aa_baseline[aa[good]] == ss[good]).float().mean().item(),
             ss_accuracy=(probe.ss(hidden).argmax(-1)[good] == ss[good]).float().mean().item(),
@@ -106,7 +103,7 @@ def main():
     p.add_argument("out", type=Path)
     p.add_argument("--split", choices=("valid", "test"), default="valid")
     p.add_argument("--probe-steps", type=int, default=2000)
-    p.add_argument("--seed", type=int, default=91)
+    p.add_argument("--seed", type=int, default=SEED)
     p.add_argument("--device", default="cuda")
     a = p.parse_args()
     if a.probe_steps < 1:
@@ -123,7 +120,8 @@ def main():
     probe_fit(model, probe, train, a.probe_steps, a.seed, a.device)
     data = Corpus(a.pack, a.split, a.geometry)
     baseline = residue_baseline(a.pack, train, a.device)
-    results = list(score(model, probe, data, a.seed, a.device, *baseline))
+    panel = MaskedPanel(data, a.device, a.seed)
+    results = list(score(model, probe, data, panel, panel.score(model), a.device, *baseline))
     a.out.mkdir(parents=True, exist_ok=True)
     with (a.out / "proteins.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=results[0])
@@ -132,6 +130,7 @@ def main():
     contacts = [r["contact_precision"] for r in results if r["contact_precision"] is not None]
     summary = dict(
         split=a.split,
+        mask_hash=panel.mask_hash,
         proteins=len(results),
         scored_contacts=len(contacts),
         masked_nll=sum(r["nll_sum"] for r in results) / sum(r["masked"] for r in results),

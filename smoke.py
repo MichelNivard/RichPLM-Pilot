@@ -197,6 +197,20 @@ def main():
             expected = sum(entry[k] for k in ("mlm", "3di", "distance_global", "distance_long")) / 4
             assert math.isclose(entry["total_loss"], expected, rel_tol=1e-6)
             assert 0 < entry["eligible_long_pairs"] < entry["eligible_pairs"]
+        traces = [
+            json.loads((root / d / "validation_curve.json").read_text())
+            for d in ("mlm", "joint", "uninterrupted")
+        ]
+        assert traces[1] == traces[2]
+        assert traces[0]["mask_hash"] == traces[1]["mask_hash"]
+        for arm, trace in zip(("mlm", "joint"), traces):
+            end = json.loads((root / ("eval-" + arm) / "summary.json").read_text())
+            points = trace["points"]
+            assert points[0]["tokens"] == 0 and points[-1]["tokens"] == tokens
+            assert len({p["step"] for p in points}) == len(points) > 2
+            assert end["mask_hash"] == trace["mask_hash"]
+            assert math.isclose(points[-1]["masked_nll"], end["masked_nll"], abs_tol=1e-10)
+        assert traces[0]["points"][0]["nll_by_protein"] == traces[1]["points"][0]["nll_by_protein"]
         for key, v in resumed["model_state_dict"].items():
             torch.testing.assert_close(v, whole["model_state_dict"][key], rtol=0, atol=0)
         run("compare", "eval-mlm", "eval-joint")

@@ -13,6 +13,35 @@ def read_records(catalog, tasks):
         return [r for r in csv.DictReader(f, delimiter="\t") if r["task"] in tasks]
 
 
+def paired_results(task, left_dir, right_dir):
+    pair = [json.loads((d / "results.json").read_text()) for d in (left_dir, right_dir)]
+    A, B = pair
+    if [x["arm"] for x in pair] != ["mlm", "joint"] or any(x["task"] != task for x in pair):
+        raise ValueError("expected matching MLM and joint tasks")
+    for key in (
+        "catalog",
+        "training_stream",
+        "position",
+        "baseline",
+        "protocol",
+        "inference_dtype",
+    ):
+        if A[key] != B[key]:
+            raise ValueError("unmatched " + key)
+    left, right = A["rows"], B["rows"]
+    if [x["id"] for x in left] != [x["id"] for x in right]:
+        raise ValueError("unmatched external cases")
+    if task == "dms":
+        from variant_eval import compare
+
+        result = compare(left, right)
+    else:
+        from embedding_eval import compare
+
+        result = compare(task, left, right)
+    return pair, result
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
@@ -35,31 +64,7 @@ def main():
     c.add_argument("right", type=Path)
     a = p.parse_args()
     if a.command == "compare":
-        pair = [json.loads((d / "results.json").read_text()) for d in (a.left, a.right)]
-        A, B = pair
-        if [x["arm"] for x in pair] != ["mlm", "joint"] or any(x["task"] != a.task for x in pair):
-            p.error("expected matching MLM and joint tasks")
-        for key in (
-            "catalog",
-            "training_stream",
-            "position",
-            "baseline",
-            "protocol",
-            "inference_dtype",
-        ):
-            if A[key] != B[key]:
-                raise ValueError("unmatched " + key)
-        left, right = A["rows"], B["rows"]
-        if [x["id"] for x in left] != [x["id"] for x in right]:
-            raise ValueError("unmatched external cases")
-        if a.task == "dms":
-            from variant_eval import compare
-
-            result = compare(left, right)
-        else:
-            from embedding_eval import compare
-
-            result = compare(a.task, left, right)
+        _, result = paired_results(a.task, a.left, a.right)
         print(json.dumps(result, indent=2, allow_nan=False))
         return
     catalog_hash = sha256(a.catalog / "manifest.json")

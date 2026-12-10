@@ -296,6 +296,26 @@ def main():
                     stdout=f,
                 )
             assert json.loads(out.read_text())
+        # Exercise the end-user report on the final models and all four external tasks.
+        runs = root / "runs"
+        (runs / "train").mkdir(parents=True)
+        for i, arm in enumerate(("mlm", "joint")):
+            (runs / "train" / arm).symlink_to(root / arm, target_is_directory=True)
+            (root / arm / "submissions.tsv").write_text(f"{i + 1}\t2\t60\n")
+        (runs / "external").symlink_to(root, target_is_directory=True)
+        acct = root / "accounting.psv"
+        acct.write_text(
+            "JobIDRaw|ElapsedRaw|AllocTRES|State\n1|1800|gres/gpu=2|COMPLETED\n2|2700|gres/gpu:h100=2|COMPLETED\n"
+        )
+        run("allocation_report", runs, "--curves-only")
+        run("allocation_report", runs, "--sacct-file", acct)
+        bundle = runs / "allocation-report"
+        assert (bundle / "validation_loss.pdf").stat().st_size > 1000
+        assert (bundle / "validation_loss.png").read_bytes()[:4] == b"\x89PNG"
+        with (bundle / "external_results.csv").open() as f:
+            assert {r["task"] for r in csv.DictReader(f)} == {"ec", "dms", "loc", "tape"}
+        report = (bundle / "report.md").read_text()
+        assert "| Sequence only | 1.00 |" in report and "| Sequence + structure | 1.50 |" in report
         d = json.loads((root / "dms.report").read_text())
         assert set(d) == {"full", "one_window", "multi_window", "full_activity"}
         assert all(math.isfinite(r["difference"]) for r in d.values())
