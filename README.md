@@ -1,8 +1,10 @@
 # RichPLM Pilot
 
-Does a protein language model learn more about structure when it has to predict structure from its very first update? Train two 114M-parameter encoders from the same random initialization. Both see the same amino-acid sequences and predict the same masked residues. The joint model also predicts the withheld Foldseek 3Di state at those positions and a Cα distance for every confident residue pair in each available structure. At inference, both models take an amino-acid sequence alone.
+Does a protein language model learn more about structure when it has to predict structure from its very first update? Train two 114M-parameter encoders from the same random initialization. Both see the same amino-acid sequences and predict the same masked residues. The joint model also predicts the Foldseek 3Di state at every labeled residue and a Cα distance for every confident residue pair in each available structure. At inference, both models take an amino-acid sequence alone.
 
-**What is the joint model optimizing?** Each update takes the arithmetic mean of four losses. Masked amino-acid prediction, masked 3Di prediction, distance error over all confident residue pairs, and distance error over confident pairs at sequence separation ≥24 each receive a coefficient of ¼. The two distance terms use the same predicted map. Sequence neighbours contribute to the global term and long-range pairs contribute to both. The sequence-only control uses masked-AA loss alone.
+**What is the joint model optimizing?** Each update takes the arithmetic mean of four losses. Masked amino-acid prediction, 3Di prediction at all labeled positions, distance error over all confident residue pairs, and distance error over confident pairs at sequence separation ≥24 each receive a coefficient of ¼. The two distance terms use the same predicted map. Sequence neighbours contribute to the global term and long-range pairs contribute to both. The sequence-only control uses masked-AA loss alone.
+
+**Can the model see the amino acid when it predicts 3Di?** Yes. The amino acid is an observed predictor at deployment. The 3Di label describes its interaction with a neighbour in the folded structure and only enters the loss. One shared forward pass uses ordinary MLM corruption on 15% of amino-acid positions. The 3Di head scores every labeled position, including those with a visible amino acid. Keeping the native identity hidden at positions replaced by MLM protects the AA task. On clean held-out sequences, we also report how well the most frequent training-set 3Di state for each amino-acid type predicts the label, alongside guessing the same majority state everywhere. The gain above this simple lookup shows how much the probe adds beyond residue identity alone. [Foldseek structural alphabet](https://www.nature.com/articles/s41587-023-01773-0)
 
 **Why defer multiple sequence alignments (MSAs)?** The original proposal also trains on evolutionary profiles. Computing a position-specific scoring matrix (PSSM) from a finished alignment is relatively cheap. Searching for homologues and building alignments for millions of proteins is the expensive preparation step. This pilot uses published 3Di tokens and AlphaFold coordinates, so a CPU workstation can prepare the supervision without running a structure predictor or an MSA search. With the full allocation, we can add MSA-derived profiles and coevolution targets and measure what they contribute beyond structure. [Original scaling measurements](https://github.com/MichelNivard/RichPLMpipeline/blob/be678fea486fa28c26cde72cd852457c2c1bb6fb/docs/SCALING.md)
 
@@ -59,13 +61,20 @@ bash submit.sh calibrate "$account" "$cal" "$calgeo" "$runs"
 squeue -u "$USER"
 ```
 
-The pair requests up to **20 H100-hours** in total. Each arm gets one 10-hour reservation and checkpoints after 580 minutes of active time. Calibration uses the production architecture, batch shapes, data loader and distance objectives. Both completed jobs write a small `calibration.json` and `steps.jsonl`. Production initializes afresh. Set the GPU resources and partition in both Slurm scripts if using another site.
+Calibration spends at most **20 H100-hours across both arms and all GPU counts**. The default tests 1, 2 and 4 H100s per arm on a single node. Each arm gets 200, 100 and 50 wall minutes respectively. The final five minutes of each reservation are available for checkpointing. All six jobs use the same calibration sample, the same global batch of 8,192 padded tokens and the production architecture. Each writes its measured **aggregate** nonpadding residues per second. Production starts afresh. Calibrations from the earlier masked-3Di objective need to be rerun. Set `LAYOUTS="1 2"` before submission to compare only those layouts, or `LAYOUTS=1` for the original two ten-hour jobs. Use a fresh calibration directory for each comparison.
 
-**Why one H100 per arm on Anvil?** Each AI node has four 80 GB H100s. Purdue documents shared GPU nodes and gives an `ai` example requesting one GPU. Both pilot scripts use `--partition=ai --nodes=1 --gpus-per-node=1`, six CPU cores and 48 GB of host RAM. This fits Purdue's one-GPU-hour accounting tier. A ten-hour calibration job on one GPU uses approximately ten Anvil AI service units. The two arms can run concurrently wherever Slurm places them. [ACCESS Anvil AI resource](https://support.access-ci.org/documentation/resources/anvil-ai) · [Purdue Anvil SU accounting](https://docs.rcac.purdue.edu/userguides/anvil/jobs/#gpu-nodes) · [Purdue one-GPU Slurm example](https://rcac-docs.s3-hosted.rcac.purdue.edu/assets/pdfs/lifesciences/RCAC-slurm-quick-reference.pdf)
+**Anvil wall time and billing.** The `ai` partition offers up to 48 hours per job on shared nodes containing four 80 GB H100s each. One H100 is a valid request. The launcher reserves six CPU cores and 48 GB host memory per GPU. Both arms are independent and can run concurrently. At the full 400 GPU-hours **per arm**, their overlapping training times would be:
 
-Use the first calibration job ID printed by `sbatch` to check the allocated resources and elapsed time. The allocation row should show `gres/gpu=1` under `AllocTRES`. `mybalance` reports the allocation balance.
+| H100s per arm | GPUs in use if both run | Running time per arm at 400 GPU-hours | Reservations per arm at the 48 h limit |
+|---:|---:|---:|---|
+| 1 | 2 | 400 h (16 d 16 h) | 8 × 48 h + 16 h |
+| 2 | 4 | 200 h (8 d 8 h) | 4 × 48 h + 8 h |
+| 4 | 8 | 100 h (4 d 4 h) | 2 × 48 h + 4 h |
+
+These times exclude queue waits. Larger requests may wait longer and can process fewer residues per billed GPU-hour. A two-GPU job per arm uses four GPUs across the experiment when both run. Slurm chooses their placement. ACCESS reported a 91.1-hour average wait across the partition for the 30 days through 8 December 2026. That mix of jobs gives no layout-specific queue guarantee. Check current scheduling estimates for your jobs and set a queue-delay assumption in step 4. [ACCESS queue and wait trends](https://support.access-ci.org/documentation/resources/anvil-ai) · [Purdue Anvil partitions and GPU accounting](https://docs.rcac.purdue.edu/userguides/anvil/jobs/) · [Purdue single-GPU example](https://rcac-docs.s3-hosted.rcac.purdue.edu/assets/pdfs/lifesciences/RCAC-slurm-quick-reference.pdf)
 
 ```bash
+squeue --start -u "$USER"
 sacct -X -j JOBID --format=JobID,Account,Partition,State,Elapsed,ReqTRES%60,AllocTRES%60
 mybalance
 ```
@@ -90,7 +99,16 @@ print("Actual coordinate coverage", geo["coverage"])
 PYCODE
 ```
 
-The residue budget is `floor(400 × 3600 × 0.90 × slower_arm_residues_per_second)`. The rates combine logged interval times after warm-up. Selection takes the longest prefix of the seeded protein order whose **actual total cropped length** fits the budget and the 15M ceiling. This maximizes the one-pass cohort along a prespecified random ordering without favouring short proteins. The manifest records both rates and the exact selected rows, protein count, residue count and input hashes. At mean retained length 220, 1,000 residues/s permits about 5.9M proteins; 2,000 permits about 11.8M; around 2,550 reaches the 15M ceiling if enough eligible proteins are available. These are illustrative rates. Use a fresh output directory for a new selection.
+By default the planner selects the layout that fits the most distinct proteins under 400 GPU-hours per arm. If two layouts cover the same corpus it chooses the shorter projected calendar time. Each layout uses the slower arm's measured aggregate throughput, divided by its GPU count to get throughput per billed GPU-hour, with 10% headroom. It walks the same random order and sums actual cropped lengths. Both arms then read the same frozen manifest once. The manifest includes protein and residue counts, row hashes, the chosen GPU count and the wall time and GPU-hours for every alternative.
+
+**If you have a deadline**, use this command *in place of* the first `cohort.py` production command above. The example allows 14 calendar days from training submission and assumes 12 hours in queue before each segment on the critical path. Substitute estimates from your allocation. Calibration, CPU staging and downstream evaluation take additional time. The assumed wait is a scenario input. Slurm controls the actual start times.
+
+```bash
+python cohort.py "$pool" "$screen" "$pack" --calibration "$runs/calibrate" \
+    --wall-days 14 --queue-hours-per-job 12 --chunk-hours 48
+```
+
+The planner accounts for each queue entry and can reduce the cohort equally for both arms if the deadline binds. Use `--chunk-hours 24` if shorter requests get better backfill on your allocation. The launcher reads the chosen segment length and GPU count from the manifest. For a sensitivity analysis use a fresh output directory for each candidate plan.
 
 **Preparing on a workstation.** Use the same code revision on both machines. Transfer the calibration pack and geometry before step 3. Return only the two completion records and logs to the workstation. Transfer the finished production pack, geometry, external catalog and EC baseline before step 5. The training server needs neither the candidate FASTA nor the original coordinate archive. Example commands from the workstation, after replacing the destination:
 
@@ -101,7 +119,7 @@ ssh "$server" "mkdir -p '$project/work' '$project/runs/adaptive'"
 git archive HEAD | ssh "$server" "tar -x -C '$project'"
 rsync -a --partial --exclude=identity.sqlite "$cal" "$calgeo" "$server:$project/work/"
 # After calibration on the server:
-rsync -a --include='*/' --include=calibration.json --include=steps.jsonl --exclude='*' "$server:$project/runs/adaptive/calibrate/" "$runs/calibrate/"
+rsync -a --include='*/' --include=layouts.txt --include=calibration.json --include=steps.jsonl --exclude='*' "$server:$project/runs/adaptive/calibrate/" "$runs/calibrate/"
 # After step 4 on the workstation:
 rsync -a --partial --exclude=identity.sqlite "$pack" "$geo" "$catalog" "$server:$project/work/"
 rsync -a "$runs/ec-sequence.json" "$server:$project/runs/adaptive/"
@@ -125,7 +143,11 @@ bash submit.sh test "$account" "$pack" "$geo" "$runs"
 python compare.py "$runs/test/mlm" "$runs/test/joint"
 ```
 
-Each arm gets a serial Slurm array of up to 33 × 12 hours on one H100. Tasks resume from `latest.pt` and finish when `final.pt` exists. The training comparison checks the final positions and prints matched protein and residue counts. Each should match the production manifest. The primary internal readout is the paired difference in long-range contact precision at L/5. Check billed hours with `sacct` before any additional submission.
+The launcher submits separate checkpoint chains for the two arms. Within an arm, each segment depends on successful completion of the preceding segment. It checkpoints five minutes before the requested limit and resumes at the next minibatch. The final reservation is shortened to keep the sum within the GPU-hour ceiling. Jobs exit when `final.pt` is present. Both comparisons check the final training position against the matched arm. Compare these counts with the production manifest before interpreting performance.
+
+On two or four GPUs, PyTorch distributes complete proteins from one logical minibatch across processes on one node. Each optimizer step uses the original global batch, mask and learning-rate schedule. The gradients for each loss use its global count of labeled residues or eligible proteins. Checkpoints include every rank's random-number state. Internal and external evaluation jobs each request one GPU.
+
+The per-arm file `runs/adaptive/train/ARM/submissions.tsv` lists job IDs, GPU counts and wall minutes. A failed segment blocks its successors. Check its Slurm log, `latest.pt` and billed hours before recovery. If production finishes early you can cancel the remaining pending segments belonging to that arm. Slurm will otherwise start them and the launcher exits immediately. The primary internal readout is the paired difference in long-range contact precision at L/5.
 
 ## 6. Run external validation
 
@@ -151,7 +173,7 @@ done
 
 **Embedding coverage.** Training and test proteins with noncanonical residues are counted separately in the catalog manifest. The canonical EC test set has 391 proteins, the HPA test set has 1,717, and TAPE has 718 fold-holdout examples. Exact copies of a task's test sequences are removed from its labelled reference set. Longer proteins are tiled with overlapping context and each residue is counted once when pooling. Full-context and windowed results are reported separately. Embeddings are cached by checkpoint and catalog. Completed blocks survive interruption. H100 inference uses bfloat16 weights, and CPU inference uses float32. These readouts measure transfer to held-out labels. A gain in experimental stability can still reflect better learned structure.
 
-**Offline checks.** With both requirement sets, `requirements-external.txt` and MMseqs2 installed, run `python smoke.py` and `python smoke_external.py`. The latter uses a small fixture and explicitly simulated throughput to exercise holdout screening, cohort sizing and all four comparisons.
+**Offline checks.** With both requirement sets, `requirements-external.txt` and MMseqs2 installed, run `python smoke.py`, `python smoke_external.py` and `python smoke_parallel.py`. The external test uses a small fixture and explicitly simulated throughput to exercise holdout screening, cohort sizing and all four comparisons.
 
 ## Data attribution
 

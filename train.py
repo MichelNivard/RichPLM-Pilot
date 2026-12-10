@@ -1,4 +1,4 @@
-"""Train one matched arm on one H100. Resume at an exact minibatch boundary."""
+"""Train one matched arm on one node. Resume at an exact minibatch boundary."""
 
 import argparse
 import json
@@ -8,6 +8,9 @@ import time
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel
+from parallel import ShardedObjective, checkpoint_rng
 from batches import Corpus
 from fetch import sha256
 from model import Preset, ProteinTransformer
@@ -62,6 +65,15 @@ def main():
     started = time.monotonic()
     device = torch.device(args.device)
     use_cuda = device.type == "cuda"
+    world = int(os.environ.get("WORLD_SIZE", 1))
+    rank = int(os.environ.get("RANK", 0))
+    if world > 1:
+        if use_cuda:
+            device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+            torch.cuda.set_device(device)
+        dist.init_process_group("nccl" if use_cuda else "gloo")
+        if args.distance_mode == "sampled":
+            parser.error("multi-GPU training requires full distances")
     torch.manual_seed(args.seed)
     torch.set_float32_matmul_precision("high")
     preset = Preset(32, 2, 4, 128, 8) if args.tiny else Preset()
@@ -76,8 +88,9 @@ def main():
             args.tokens != manifest["splits"]["train"]["tokens"]
             or args.padded_tokens != expected["batch"]
             or args.distance_mode == "sampled"
+            or world != expected.get("gpus", 1)
             or args.tiny
-            or expected["loss_version"] != LOSS_VERSION
+            or (expected["loss_version"] != LOSS_VERSION and not (args.run / "latest.pt").exists())
         ):
             parser.error(
                 "production requires its calibrated batch, full-size model, full geometry and one complete pass"
@@ -97,6 +110,15 @@ def main():
         pack=sha256(args.pack / "manifest.json"),
         geo=sha256(args.geometry / "manifest.json") if args.geometry else None,
     )
+    distributed = None
+    if world > 1:
+        signature["world_size"] = world
+        distributed = DistributedDataParallel(
+            ShardedObjective(model, args, rank, world),
+            device_ids=[device.index] if use_cuda else None,
+            find_unused_parameters=True,
+        )
+        torch.manual_seed(args.seed + 1 + rank)
     args.run.mkdir(parents=True, exist_ok=True)
     latest = args.run / "latest.pt"
     distance_mode = args.distance_mode or "full"
@@ -105,8 +127,13 @@ def main():
         ck = torch.load(latest, map_location="cpu", weights_only=False)
         # A resumed run must keep the objective used for its preceding updates.
         signature["loss_version"] = ck["signature"].setdefault("loss_version", 1)
-        if signature["loss_version"] not in (1, LOSS_VERSION):
+        if signature["loss_version"] not in (1, 2, LOSS_VERSION):
             raise ValueError("unrecognized checkpoint loss version")
+        if (
+            selection.get("kind") == "production"
+            and signature["loss_version"] != selection["settings"]["loss_version"]
+        ):
+            raise ValueError("checkpoint and production calibration used different objectives")
         if args.arm == "joint":
             previous_mode = ck["signature"].get("distance_mode", "sampled")
             ck["signature"]["distance_mode"] = previous_mode
@@ -114,17 +141,23 @@ def main():
             signature["distance_mode"] = distance_mode
         if ck["signature"] != signature:
             raise ValueError("resume configuration or data changed")
+        if distributed is not None:
+            distributed.module.loss_version = signature["loss_version"]
         model.load_state_dict(ck["model_state_dict"])
         optimizer.load_state_dict(ck["optimizer"])
-        torch.set_rng_state(ck["rng"])
+        state = ck["rank_rng"][rank] if world > 1 else dict(cpu=ck["rng"], cuda=ck["cuda_rng"])
+        torch.set_rng_state(state["cpu"])
         if use_cuda:
-            torch.cuda.set_rng_state(ck["cuda_rng"], device)
+            torch.cuda.set_rng_state(state["cuda"], device)
         step, tokens, epoch, cursor, proteins = ck["position"]
         del ck
     elif args.arm == "joint":
         signature["distance_mode"] = distance_mode
 
     def save():
+        ranks = checkpoint_rng(device, world) if world > 1 else None
+        if rank:
+            return
         base = dict(
             model_state_dict=model.state_dict(),
             architecture=preset.to_dict(),
@@ -136,6 +169,7 @@ def main():
             dict(
                 **base,
                 optimizer=optimizer.state_dict(),
+                rank_rng=ranks,
                 rng=torch.get_rng_state(),
                 cuda_rng=torch.cuda.get_rng_state(device) if use_cuda else None,
             ),
@@ -147,6 +181,8 @@ def main():
     if tokens >= args.tokens:
         if not (args.run / "final.pt").exists():
             save()
+        if world > 1:
+            dist.destroy_process_group()
         return
     initial_step = step
     mark, previous_tokens = time.monotonic(), tokens
@@ -166,15 +202,19 @@ def main():
             optimizer.param_groups[0]["lr"] = 3e-4 * ratio
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_cuda):
-                loss, parts = step_loss(
-                    model,
-                    batch,
-                    args.arm,
-                    args.seed,
-                    step,
-                    args.pairs,
-                    distance_mode,
-                    loss_version=signature["loss_version"],
+                loss, parts = (
+                    distributed(batch, step)
+                    if distributed is not None
+                    else step_loss(
+                        model,
+                        batch,
+                        args.arm,
+                        args.seed,
+                        step,
+                        args.pairs,
+                        distance_mode,
+                        loss_version=signature["loss_version"],
+                    )
                 )
             if step == 0 and args.arm == "joint" and parts["eligible_pairs"].item() == 0:
                 raise ValueError(
@@ -201,20 +241,26 @@ def main():
                     peak_GiB=torch.cuda.max_memory_allocated(device) / 2**30 if use_cuda else 0,
                     **{key: float(val) for key, val in parts.items()},
                 )
-                print(json.dumps(row), flush=True)
-                with (args.run / "steps.jsonl").open("a") as out:
-                    out.write(json.dumps(row) + "\n")
+                if rank == 0:
+                    print(json.dumps(row), flush=True)
+                    with (args.run / "steps.jsonl").open("a") as out:
+                        out.write(json.dumps(row) + "\n")
                 mark, previous_tokens = now, tokens
             end_chunk = (args.minutes > 0 and time.monotonic() - started >= 60 * args.minutes) or (
                 args.chunk_steps > 0 and step - initial_step >= args.chunk_steps
             )
+            if world > 1:
+                flag = torch.tensor(int(end_chunk), device=device)
+                dist.broadcast(flag, src=0)
+                end_chunk = bool(flag.item())
             if step % args.save_every == 0 or end_chunk or tokens >= args.tokens:
                 save()
             if end_chunk or tokens >= args.tokens:
-                if args.calibration:
+                if args.calibration and rank == 0:
                     report = dict(
                         arm=args.arm,
                         device=device.type,
+                        gpus=world,
                         gpu=torch.cuda.get_device_name(device) if use_cuda else "CPU",
                         tiny=args.tiny,
                         batch=args.padded_tokens,
@@ -228,6 +274,8 @@ def main():
                     temp = args.run / "calibration.part"
                     temp.write_text(json.dumps(report, indent=2))
                     temp.replace(args.run / "calibration.json")
+                if world > 1:
+                    dist.destroy_process_group()
                 return
         epoch, cursor = epoch + 1, 0
 

@@ -12,6 +12,7 @@ from batches import Corpus
 from model import load_checkpoint_model
 from objectives import LONG_RANGE, corrupt, distance_scores, full_distance
 from torch import nn
+from protocol import residue_histogram
 
 
 class Probe(nn.Module):
@@ -44,8 +45,20 @@ def probe_fit(model, probe, data, steps, seed, device):
         epoch += 1
 
 
+def residue_baseline(pack, train, device):
+    counts = json.loads((pack / "manifest.json").read_text()).get("train_aa_3di_counts")
+    if counts is None:  # Older packs lack the cached training-only table.
+        counts = np.zeros((20, 20), dtype=np.int64)
+        for start in range(0, len(train.aa), 1_000_000):
+            block = slice(start, start + 1_000_000)
+            counts += residue_histogram(train.aa[block], train.ss[block])
+    counts = np.asarray(counts)
+    states = np.where(counts.sum(1) > 0, counts.argmax(1), counts.sum(0).argmax())
+    return torch.as_tensor(states, device=device), int(counts.sum(0).argmax())
+
+
 @torch.inference_mode()
-def score(model, probe, data, seed, device):
+def score(model, probe, data, seed, device, aa_baseline, majority_state):
     for row in range(len(data.length)):
         aa, good, ss, xyz = data.get(np.array([row]), True, True, device)
         gen = torch.Generator(device=device).manual_seed(seed + row)
@@ -58,6 +71,8 @@ def score(model, probe, data, seed, device):
             n=int(good.sum()),
             masked=int(selected.sum()),
             nll_sum=nll,
+            ss_majority_accuracy=(ss[good] == majority_state).float().mean().item(),
+            ss_aa_only_accuracy=(aa_baseline[aa[good]] == ss[good]).float().mean().item(),
             ss_accuracy=(probe.ss(hidden).argmax(-1)[good] == ss[good]).float().mean().item(),
             contact_precision=None,
             tested_pairs=0,
@@ -107,7 +122,8 @@ def main():
     train = Corpus(a.pack, "train", a.geometry)
     probe_fit(model, probe, train, a.probe_steps, a.seed, a.device)
     data = Corpus(a.pack, a.split, a.geometry)
-    results = list(score(model, probe, data, a.seed, a.device))
+    baseline = residue_baseline(a.pack, train, a.device)
+    results = list(score(model, probe, data, a.seed, a.device, *baseline))
     a.out.mkdir(parents=True, exist_ok=True)
     with (a.out / "proteins.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=results[0])
@@ -120,6 +136,11 @@ def main():
         scored_contacts=len(contacts),
         masked_nll=sum(r["nll_sum"] for r in results) / sum(r["masked"] for r in results),
         macro_3di=np.mean([r["ss_accuracy"] for r in results]),
+        macro_3di_majority=np.mean([r["ss_majority_accuracy"] for r in results]),
+        macro_3di_aa_only=np.mean([r["ss_aa_only_accuracy"] for r in results]),
+        macro_3di_gain_over_aa_only=np.mean(
+            [r["ss_accuracy"] - r["ss_aa_only_accuracy"] for r in results]
+        ),
         macro_contact_precision=np.mean(contacts) if contacts else None,
         probe_steps=a.probe_steps,
         probe_distance_mode="full",

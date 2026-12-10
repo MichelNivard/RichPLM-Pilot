@@ -12,25 +12,82 @@ KIT="$(cd -- "$(dirname -- "$0")" && pwd)"
 PYTHON="$(command -v python)"
 export MODE PACK GEO RUNS KIT PYTHON
 for f in "$PACK/manifest.json" "$GEO/manifest.json"; do test -r "$f"; done
+
+submit() {
+    local minutes="$1"
+    shift
+    sbatch --parsable -A "$account" --time="$minutes" --gpus-per-node="$GPUS" \
+      --mem="$((48 * GPUS))G" --cpus-per-task="$((6 * GPUS))" \
+      --job-name="rplm-$MODE-${GPUS}g-$ARM" --output="$RUNS/%x-%j.log" "$@" "$KIT/anvil.sbatch"
+}
+export ARM GPUS TOKENS CHUNK_MINUTES
 case "$MODE" in
-    calibrate) opts=(--time=10:00:00); export TOKENS=1000000000000 CHUNK_MINUTES=580 ;;
-    train) opts=(--time=12:00:00 --array=1-33%1)
-           target=(--passes "${TRAIN_PASSES:-1}")
-           if [[ "${TRAIN_PASSES:-1}" == auto ]]; then target=(--calibration "$RUNS/calibrate"); fi
-           TOKENS="$("$PYTHON" "$KIT/budget.py" "$PACK" "${target[@]}" --token-value)"
-           export TOKENS CHUNK_MINUTES=700 ;;
-    valid|test) opts=(--time=08:00:00) ;;
+    calibrate)
+        read -r -a layouts <<< "${LAYOUTS:-1 2 4}"
+        declare -A seen=()
+        for GPUS in "${layouts[@]}"; do
+            [[ "$GPUS" =~ ^(1|2|4)$ && -z "${seen[$GPUS]:-}" ]] || { echo "Use distinct layouts from 1, 2, 4" >&2; exit 2; }
+            seen[$GPUS]=1
+        done
+        # The catalog of requested layouts also prevents choosing from a half-complete race.
+        mkdir -p "$RUNS/calibrate"
+        (set -C; echo "${layouts[*]}" > "$RUNS/calibrate/layouts.txt") || { echo "Use a fresh calibration directory" >&2; exit 2; }
+        export TOKENS=1000000000000
+        for GPUS in "${layouts[@]}"; do
+            minutes=$((600 / ${#layouts[@]} / GPUS))
+            CHUNK_MINUTES=$((minutes - 5))
+            for ARM in mlm joint; do
+                jid=$(submit "$minutes")
+                echo "calibrate $ARM ${GPUS} GPU(s): $jid"
+            done
+        done ;;
+    train)
+        read -r GPUS total_minutes chunk kind < <("$PYTHON" - "$PACK" <<'PYTHON'
+import json, math, sys
+from pathlib import Path
+selection = json.loads((Path(sys.argv[1]) / 'manifest.json').read_text()).get('selection', {})
+g = selection.get('settings', {}).get('gpus', 1)
+print(g, math.floor(60 * selection.get('hours_per_arm', 400) / g), selection.get('chunk_hours', 48), selection.get('kind', 'legacy'))
+PYTHON
+)
+        [[ "$chunk" =~ ^([1-9]|[1-3][0-9]|4[0-8])$ && "$total_minutes" -ge 1 ]] || { echo "Invalid reservation plan in manifest" >&2; exit 2; }
+        if [[ "$kind" == production && "${TRAIN_PASSES:-1}" != 1 ]]; then echo "Production requires one matched pass" >&2; exit 2; fi
+        target=(--passes "${TRAIN_PASSES:-1}")
+        if [[ "${TRAIN_PASSES:-1}" == auto ]]; then target=(--calibration "$RUNS/calibrate"); fi
+        TOKENS="$("$PYTHON" "$KIT/budget.py" "$PACK" "${target[@]}" --token-value)"
+        for ARM in mlm joint; do
+            dest="$RUNS/train/$ARM"
+            mkdir -p "$dest"
+            [[ ! -e "$dest/final.pt" ]] || continue
+            exec 8>"$dest/.submit.lock"
+            flock -n 8 || { echo "Another submitter owns $dest" >&2; exit 2; }
+            ledger="$dest/submissions.tsv"
+            touch "$ledger"
+            left=$total_minutes
+            after=()
+            while read -r jid booked_gpus minutes; do
+                [[ "$booked_gpus" == "$GPUS" && "$jid" =~ ^[0-9]+$ && "$minutes" =~ ^[0-9]+$ ]] || { echo "Invalid submission ledger" >&2; exit 2; }
+                left=$((left - minutes))
+                after=(--dependency="afterok:$jid" --kill-on-invalid-dep=yes)
+            done < "$ledger"
+            while (( left > 0 )); do
+                minutes=$((chunk * 60))
+                if (( minutes > left )); then minutes=$left; fi
+                CHUNK_MINUTES=$((minutes > 5 ? minutes - 5 : 1))
+                export LAST_SEGMENT=0
+                if (( minutes == left )); then LAST_SEGMENT=1; fi
+                jid=$(submit "$minutes" "${after[@]}")
+                jid=${jid%%;*}
+                printf '%s\t%s\t%s\n' "$jid" "$GPUS" "$minutes" >> "$dest/submissions.tsv"
+                echo "train $ARM ${GPUS} GPU(s), $minutes minutes: $jid"
+                after=(--dependency="afterok:$jid" --kill-on-invalid-dep=yes)
+                left=$((left - minutes))
+            done
+            exec 8>&-
+        done ;;
+    valid|test)
+        GPUS=1
+        for ARM in mlm joint; do test -f "$RUNS/train/$ARM/final.pt"; done
+        for ARM in mlm joint; do submit 480; done ;;
     *) echo "Unknown mode: $MODE" >&2; exit 2 ;;
 esac
-for ARM in mlm joint; do
-    export ARM
-    if [[ "$MODE" == calibrate && -e "$RUNS/calibrate/$ARM/steps.jsonl" ]]; then
-        echo "Use a fresh RUNS directory for a new calibration" >&2; exit 2
-    fi
-    if [[ "$MODE" == valid || "$MODE" == test ]]; then test -f "$RUNS/train/$ARM/final.pt"; fi
-done
-for ARM in mlm joint; do
-    export ARM
-    sbatch -A "$account" "${opts[@]}" --job-name="rplm-$MODE-$ARM" \
-      --output="$RUNS/%x-%A_%a.log" "$KIT/anvil.sbatch"
-done

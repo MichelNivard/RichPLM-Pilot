@@ -12,6 +12,7 @@ if [[ "$MODE" == valid || "$MODE" == test ]]; then
         "$RUNS/$MODE/$ARM" --split "$MODE"
 fi
 dest="$RUNS/$MODE/$ARM"
+if [[ "$MODE" == calibrate ]]; then dest="$RUNS/calibrate/gpu-$GPUS/$ARM"; fi
 mkdir -p "$dest"
 exec 9>"$dest/.job.lock"
 flock -n 9 || { echo "Another job owns $dest" >&2; exit 1; }
@@ -19,5 +20,11 @@ if [[ -f "$dest/final.pt" ]]; then exit 0; fi
 extra=(--geometry "$GEO")
 if [[ -n "${DISTANCE_MODE:-}" ]]; then extra+=(--distance-mode "$DISTANCE_MODE"); fi
 if [[ "$MODE" == "calibrate" ]]; then extra+=(--log-every 10 --calibration); fi
-"$PYTHON" "$KIT/train.py" "$PACK" "$dest" --arm "$ARM" --tokens "$TOKENS" \
+launcher=("$PYTHON")
+if (( GPUS > 1 )); then launcher+=(-m torch.distributed.run --standalone --nproc-per-node="$GPUS"); fi
+"${launcher[@]}" "$KIT/train.py" "$PACK" "$dest" --arm "$ARM" --tokens "$TOKENS" \
     --padded-tokens "${PADDED_TOKENS:-8192}" --minutes "$CHUNK_MINUTES" "${extra[@]}"
+if [[ "$MODE" == train && "${LAST_SEGMENT:-0}" == 1 && ! -f "$dest/final.pt" ]]; then
+    echo "Reservation budget exhausted before the frozen cohort finished. Inspect latest.pt and sacct." >&2
+    exit 1
+fi

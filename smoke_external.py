@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 from benchmarks import AA, LOC
 from fetch import sha256
+from protocol import LOSS_VERSION
 from smoke import fixture
 from variant_eval import context_start
 
@@ -151,7 +152,7 @@ def main():
                         pack=sha256(cal / "manifest.json"),
                         geo=sha256(geo / "manifest.json"),
                         batch=512,
-                        loss_version=2,
+                        loss_version=LOSS_VERSION,
                         gpu="fixture",
                         distance_mode="full",
                     )
@@ -183,6 +184,49 @@ def main():
         assert tr["tokens"] <= 900 < tr["tokens"] + np.diff(offs)[order[len(selected)]]
         assert tr["tokens"] == int(np.diff(offs)[selected].sum()) and tr["rows"] == len(selected)
         assert not set(selected) & set(blocked) and source == manifest["selection"]["source"]
+        # At a fixed GPU-hour budget a sublinear layout loses corpus size. With
+        # a tight calendar deadline the faster multi-GPU layout can win instead.
+        import shutil
+
+        layouts = root / "layouts"
+        for gpus, factor in ((1, 1.0), (2, 1.8), (4, 3.2)):
+            base = layouts / f"gpu-{gpus}"
+            shutil.copytree(cal_logs, base)
+            for arm in ("mlm", "joint"):
+                record = base / arm / "calibration.json"
+                record.write_text(json.dumps({**json.loads(record.read_text()), "gpus": gpus}))
+                log = base / arm / "steps.jsonl"
+                lines = [json.loads(line) for line in log.read_text().splitlines()]
+                log.write_text(
+                    "".join(
+                        json.dumps({**row, "tokens_s": row["tokens_s"] * factor}) + "\n"
+                        for row in lines
+                    )
+                )
+        (layouts / "layouts.txt").write_text("1 2 4")
+        for label, expected_gpus, args in (
+            ("allocation", 1, []),
+            ("deadline", 4, ["--wall-days", "0.005", "--queue-hours-per-job", "0.02"]),
+        ):
+            target = root / label
+            run(
+                "cohort",
+                pool,
+                screen,
+                target,
+                "--calibration",
+                layouts,
+                "--hours-per-arm",
+                0.25,
+                "--efficiency",
+                1,
+                *args,
+            )
+            choice = json.loads((target / "manifest.json").read_text())["selection"]
+            assert choice["settings"]["gpus"] == expected_gpus and len(choice["layouts"]) == 3
+            assert max(choice["projected_hours_by_arm"].values()) <= 0.25
+            if args:
+                assert max(choice["projected_calendar_hours_by_arm"].values()) <= 0.005 * 24
         from batches import Corpus
 
         prod_geo = root / "prod-geo"

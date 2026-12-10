@@ -11,9 +11,10 @@ from pathlib import Path
 import numpy as np
 from budget import steady_rate
 from fetch import sha256
+from protocol import LOSS_VERSION, residue_histogram
 
 
-def measured_budget(calibration, source, hours, efficiency):
+def measured_budget(calibration, source, hours, efficiency, active_hours=math.inf):
     rates = {}
     signatures = []
     for arm in ("mlm", "joint"):
@@ -25,15 +26,23 @@ def measured_budget(calibration, source, hours, efficiency):
             raise ValueError(
                 "calibration used a different candidate pool, holdout screen or sampling seed"
             )
+        if record["loss_version"] != LOSS_VERSION:
+            raise ValueError("repeat throughput calibration with the current dense 3Di objective")
         if arm == "joint" and record["distance_mode"] != "full":
             raise ValueError("expected full-distance calibration")
         rates[arm] = steady_rate(folder / "steps.jsonl")
         if not math.isfinite(rates[arm]) or rates[arm] <= 0:
             raise ValueError("invalid calibration rate")
-        signatures.append({k: record[k] for k in ("pack", "geo", "batch", "loss_version", "gpu")})
+        settings = {k: record[k] for k in ("pack", "geo", "batch", "loss_version", "gpu")}
+        settings["gpus"] = int(record.get("gpus", 1))
+        if settings["gpus"] not in (1, 2, 4):
+            raise ValueError("unrecognized calibration layout")
+        signatures.append(settings)
     if signatures[0] != signatures[1]:
         raise ValueError("mismatched calibration settings")
-    return math.floor(3600 * hours * efficiency * min(rates.values())), dict(
+    gpus = signatures[0]["gpus"]
+    elapsed = min(hours / gpus, active_hours)
+    return math.floor(3600 * elapsed * efficiency * min(rates.values())), dict(
         rates=rates, hours_per_arm=hours, efficiency=efficiency, settings=signatures[0]
     )
 
@@ -46,6 +55,7 @@ def materialize(pool, out, indices, info):
     selected = np.sort(indices)
     mapping = np.full(len(off) - 1, -1, np.int32)
     mapping[selected] = np.arange(len(selected), dtype=np.int32)
+    aa_ss_counts = np.zeros((20, 20), dtype=np.int64)
     train = out / "train"
     train.mkdir()
     with (
@@ -60,8 +70,10 @@ def materialize(pool, out, indices, info):
             lengths = off[rows + 1] - off[rows]
             pos = np.arange(lengths.max())
             points = (off[rows, None] + pos)[pos < lengths[:, None]]
-            aa.write(a[points].tobytes())
-            ss.write(s[points].tobytes())
+            amino, states = a[points], s[points]
+            aa.write(amino.tobytes())
+            ss.write(states.tobytes())
+            aa_ss_counts += residue_histogram(amino, states)
             (total + np.cumsum(lengths)).astype("<i8").tofile(ofs)
             total += int(lengths.sum())
     for split in ("valid", "test"):
@@ -87,14 +99,12 @@ def materialize(pool, out, indices, info):
     selected.astype("<i4").tofile(out / "source_rows.bin")
     splits = {s: parent["splits"][s] for s in ("valid", "test")}
     splits["train"] = dict(rows=len(selected), tokens=total)
-    if "rates" in info:
-        info["projected_hours_by_arm"] = {
-            arm: total / (3600 * rate * info["efficiency"]) for arm, rate in info["rates"].items()
-        }
+
     report = dict(
         revision=parent["revision"],
         splits=splits,
         selection=info,
+        train_aa_3di_counts=aa_ss_counts.tolist(),
         rows_sha256=sha256(out / "source_rows.bin"),
     )
     (out / "manifest.json").write_text(json.dumps(report, indent=2, sort_keys=True))
@@ -110,10 +120,38 @@ def main():
     mode.add_argument("--calibration", type=Path)
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--hours-per-arm", type=float, default=400)
+    p.add_argument(
+        "--wall-days",
+        type=float,
+        help="training deadline from submission, both arms in parallel",
+    )
+    p.add_argument(
+        "--queue-hours-per-job",
+        type=float,
+        default=0,
+        help="assumed wait before each checkpointed segment, including the first",
+    )
+    p.add_argument(
+        "--chunk-hours", type=int, default=48, help="requested Slurm wall time (1 to 48)"
+    )
     p.add_argument("--efficiency", type=float, default=0.9)
     a = p.parse_args()
     if a.out.exists() or not (0 < a.efficiency <= 1 and 0 < a.hours_per_arm <= 400):
         p.error("choose new output and positive budget within 400 hours")
+    if not 1 <= a.chunk_hours <= 48 or not 0 <= a.queue_hours_per_job < math.inf:
+        p.error("choose 1..48 chunk hours and a finite nonnegative queue delay")
+    if a.wall_days is not None and not 0 < a.wall_days < math.inf:
+        p.error("a training deadline must be positive and finite")
+    deadline = 24 * a.wall_days if a.wall_days is not None else math.inf
+    # For each possible number of reservations, deduct that many queue waits.
+    # The 10% throughput margin already includes startup, resume and final saves.
+    available = max(
+        0,
+        max(
+            min(n * a.chunk_hours, deadline - n * a.queue_hours_per_job)
+            for n in range(1, math.ceil(a.hours_per_arm / a.chunk_hours) + 1)
+        ),
+    )
     pool_hash = sha256(a.pool / "manifest.json")
     screen = json.loads((a.screen / "manifest.json").read_text())
     if screen["pool"] != pool_hash or sha256(a.screen / "blocked.npy") != screen["blocked_sha256"]:
@@ -135,7 +173,9 @@ def main():
     )
     order = order[:cap]
     info = dict(
-        source=source, eligible_before_cap=int(allowed.sum()), excluded=int((~allowed).sum())
+        source=source,
+        eligible_before_cap=int(allowed.sum()),
+        excluded=int((~allowed).sum()),
     )
     if a.calibration_size is not None:
         if a.calibration_size < 1:
@@ -143,10 +183,61 @@ def main():
         rows = order[: a.calibration_size]
         info["kind"] = "calibration"
     else:
-        budget, measured = measured_budget(a.calibration, source, a.hours_per_arm, a.efficiency)
+        requested = a.calibration / "layouts.txt"
+        paths = (
+            [a.calibration / ("gpu-" + g) for g in requested.read_text().split()]
+            if requested.exists()
+            else sorted(a.calibration.glob("gpu-*"))
+        )
+        if not paths:
+            paths = [a.calibration]  # Completed single-GPU calibration from earlier versions.
         cumulative = np.cumsum(off[order.astype(np.int64) + 1] - off[order])
-        rows = order[: np.searchsorted(cumulative, budget, side="right")]
-        info.update(kind="production", residue_budget=budget, **measured)
+        alternatives = []
+        for path in paths:
+            budget, measured = measured_budget(
+                path, source, a.hours_per_arm, a.efficiency, available
+            )
+            n = int(np.searchsorted(cumulative, budget, side="right"))
+            total = int(cumulative[n - 1]) if n else 0
+            gpus = measured["settings"]["gpus"]
+            wall = {
+                arm: total / (3600 * a.efficiency * rate) for arm, rate in measured["rates"].items()
+            }
+            alternatives.append(
+                dict(
+                    proteins=n,
+                    residues=total,
+                    residue_budget=budget,
+                    projected_wall_hours_by_arm=wall,
+                    projected_calendar_hours_by_arm={
+                        arm: t + math.ceil(t / a.chunk_hours) * a.queue_hours_per_job
+                        for arm, t in wall.items()
+                    },
+                    projected_hours_by_arm={arm: t * gpus for arm, t in wall.items()},
+                    **measured,
+                )
+            )
+        settings = [{k: v for k, v in x["settings"].items() if k != "gpus"} for x in alternatives]
+        if any(s != settings[0] for s in settings):
+            raise ValueError(
+                "layouts must use the same calibration sample, GPU type and global batch"
+            )
+        best = max(
+            alternatives,
+            key=lambda x: (
+                x["proteins"],
+                -max(x["projected_calendar_hours_by_arm"].values()),
+            ),
+        )
+        rows = order[: best["proteins"]]
+        info.update(
+            kind="production",
+            wall_days=a.wall_days,
+            queue_hours_per_job=a.queue_hours_per_job,
+            chunk_hours=a.chunk_hours,
+            layouts=alternatives,
+            **best,
+        )
     if not len(rows):
         raise ValueError("no complete protein fits the requested selection")
     a.out.parent.mkdir(parents=True, exist_ok=True)

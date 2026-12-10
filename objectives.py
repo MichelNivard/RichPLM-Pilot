@@ -3,10 +3,12 @@
 import math
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 
+from protocol import LOSS_VERSION
+
 LONG_RANGE = 24
-LOSS_VERSION = 2
 
 
 def corrupt(aa, valid, generator):
@@ -108,11 +110,40 @@ def full_distance(model, hidden, xyz, valid):
 
 
 def step_loss(
-    model, batch, arm, seed, step, pairs, distance_mode="full", loss_version=LOSS_VERSION
+    model,
+    batch,
+    arm,
+    seed,
+    step,
+    pairs,
+    distance_mode="full",
+    loss_version=LOSS_VERSION,
+    shard=None,
 ):
     aa, valid, ss, xyz = batch
     gen = torch.Generator(device=aa.device).manual_seed(seed + step)
     inputs, selected = corrupt(aa, valid, gen)
+    # Generate masks on the complete logical batch, then distribute whole proteins.
+    if shard is not None:
+        rank, world = shard
+        start = len(aa) * rank // world
+        stop = len(aa) * (rank + 1) // world
+        rows = slice(start, stop) if stop > start else slice(0, 1)
+        aa, valid, inputs, selected = (
+            aa[rows],
+            valid[rows],
+            inputs[rows],
+            selected[rows],
+        )
+        ss = ss[rows] if ss is not None else None
+        xyz = xyz[rows] if xyz is not None else None
+        if start == stop:
+            # Empty shards must take part in DDP with a finite, zero-weight forward.
+            selected = torch.zeros_like(selected)
+            if ss is not None:
+                ss = torch.full_like(ss, -100)
+            if xyz is not None:
+                xyz = torch.full_like(xyz, torch.nan)
     structural = arm != "mlm"
     output = model(
         inputs,
@@ -121,13 +152,21 @@ def step_loss(
         return_hidden=arm == "joint",
     )
 
-    def masked_ce(logits, labels):
-        return F.cross_entropy(logits.float().transpose(1, 2), labels.masked_fill(~selected, -100))
+    weights = {}
 
-    losses = {"mlm": masked_ce(output["aa_logits"], aa)}
+    def label_ce(logits, labels, include, name):
+        target = labels.masked_fill(~include, -100)
+        weights[name] = (target != -100).sum()
+        return F.cross_entropy(logits.float().transpose(1, 2), target, reduction="sum") / weights[
+            name
+        ].clamp_min(1)
+
+    losses = {"mlm": label_ce(output["aa_logits"], aa, selected, "mlm")}
     counts = {}
     if structural:
-        losses["3di"] = masked_ce(output["three_di_logits"][..., :20], ss)
+        structural_sites = valid if loss_version >= 3 else selected
+        losses["3di"] = label_ce(output["three_di_logits"][..., :20], ss, structural_sites, "3di")
+        counts["3di_labels"] = weights["3di"]
     if arm == "joint":
         h = output["hidden"]
         if loss_version == 1:
@@ -143,9 +182,33 @@ def step_loss(
             else:
                 errors, use, separation = sampled_errors(model, h, xyz, valid, pairs, gen)
             losses["distance_global"], counts["eligible_pairs"] = protein_mean(errors, use)
-            losses["distance_long"], counts["eligible_long_pairs"] = protein_mean(
-                errors, use & (separation >= LONG_RANGE)
+            distant = use & (separation >= LONG_RANGE)
+            losses["distance_long"], counts["eligible_long_pairs"] = protein_mean(errors, distant)
+            if shard is not None:
+                weights["distance_global"] = use.flatten(1).any(1).sum()
+                weights["distance_long"] = distant.flatten(1).any(1).sum()
+    if shard is not None:
+        # DDP averages gradients across ranks. Normalize by global label counts
+        # (or eligible protein counts for distance), even for a sparse tail batch.
+        values = torch.stack(list(losses.values()))
+        local = torch.stack(list(weights.values())).to(values.dtype)
+        stats = torch.cat(
+            (
+                values.detach() * local,
+                local,
+                values.new_tensor([])
+                if not counts
+                else torch.stack(list(counts.values())).to(values.dtype),
             )
+        )
+        dist.all_reduce(stats)
+        n = len(values)
+        denom = stats[n : 2 * n].clamp_min(1)
+        means = stats[:n] / denom
+        loss = (values * local / denom).mean() * shard[1]
+        parts = dict(zip(losses, means))
+        parts.update(zip(counts, stats[2 * n :]))
+        return loss, {**parts, "total_loss": means.mean()}
     if loss_version == 1:
         loss = losses["mlm"] + 0.5 * losses.get("3di", 0) + 0.25 * losses.get("distance", 0)
     else:

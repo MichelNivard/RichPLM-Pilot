@@ -8,12 +8,12 @@
 |---|---|---|
 | Input, including inference | AA IDs and padding mask | Identical |
 | Masked-AA loss | 15% selected, 80/10/10 mask/random/keep | Identical |
-| Withheld 3Di target | — | Same selected positions, cross-entropy over 20 states |
+| 3Di target | — | Cross-entropy over 20 states at every labeled residue in the crop |
 | Pair geometry | — | Global and long-range (sequence separation ≥24) Cα distance losses from one symmetric head with 128-dimensional projections |
 | Encoder | 16 pre-norm layers, width 768, 12 heads, FFN 3,072, 512-position maximum | Identical |
-| Default weighting | AA × 1 | ¼ masked AA + ¼ masked 3Di + ¼ global distance + ¼ long-range distance |
+| Default weighting | AA × 1 | ¼ masked AA + ¼ dense 3Di + ¼ global distance + ¼ long-range distance |
 
-3Di describes the tertiary environment of one residue. Two residues with similar local states can still be far apart. The pair objective asks where sequence-distant residues sit relative to one another. We never feed a ground-truth 3Di token into the encoder, even at unmasked residues. This avoids revealing a masked amino acid through an aligned structural input. A single forward pass on corrupted AA inputs serves all objectives.
+3Di describes the tertiary environment of one residue. Two residues with similar local states can still be far apart. The pair objective asks where sequence-distant residues sit relative to one another. We never feed a ground-truth 3Di token into the encoder, even at unmasked residues. This avoids revealing a masked amino acid through an aligned structural input. A single forward pass on corrupted AA inputs serves all objectives. The native AA remains available at most positions. The held-out 3Di analysis includes a training-fitted lookup that predicts the modal state for each AA, to quantify the contribution of residue identity alone.
 
 The pack stores three centered float16 Cα coordinates per residue. For each crop with at least two finite, confident coordinates (pLDDT ≥70), the joint arm reconstructs distances in the minibatch and supervises **every unordered pair** of those residues. This includes adjacent residues and sequence-distant pairs. For $m$ confident residues there are $m(m-1)/2$ labels. Each target is $\log(1+\min(d,64))$, with the Cα distance $d$ measured in Å. A second reduction takes only pairs at sequence separation ≥24. Both reductions use the same predicted scores, targets and squared errors. Each term averages within a protein and then across proteins with usable pairs for that term. A protein with only short-range labels contributes to the global mean. If a batch has no labels for a distance term, its contribution is zero and the four coefficients stay fixed. This keeps a longer chain from receiving quadratic weight solely because it contains more pairs. A crop without usable coordinates still contributes its AA and 3Di losses.
 
@@ -48,7 +48,7 @@ For a cheaper approximation, `--distance-mode sampled` draws 256 unordered pair 
 |---|---:|---|
 | MLM baseline | 400 h | One whole pass over the shared training split |
 | Joint model | 400 h | Identical data and initialization |
-| Calibration and sizing | 20 h | Two 10-hour H100 reservations measure sustained throughput on a representative screened cohort. |
+| Calibration and sizing | 20 h | Test 1, 2 and 4 H100s per arm on a shared sample and divide the same 20 GPU-hours among those jobs. |
 | Evaluation | 120 h | Held-out masked AA and shared frozen probes first, external experimental transfer next |
 | Recovery or confirmatory work | 60 h | Cover interruptions or a matched short-seed replication following the primary result |
 | **Total** | **1,000 h** | These are spending ceilings. Surplus can stay unspent. |
@@ -61,7 +61,7 @@ At mean retained length 220, one full 5M pass is approximately 1.10B real residu
 | 2,000 residues/s | 2.592B | Approximately 11.8M distinct training proteins |
 | 2,550 residues/s | 3.305B | Approximately 15M before screening and the staging ceiling |
 
-**Decision rule.** Prepare a candidate token pool across the source shards and exclude external test proteins and close sequence matches. Calibrate on a seeded random sample of 100,000 eligible proteins. Compute the single-pass budget using the slower sustained rate and 10% headroom. Walk the same seeded ordering and freeze the longest prefix with total cropped residues at or below that budget. Both arms use that manifest once. Compare the projected hours against the actual Slurm accounting when reporting results.
+**Decision rule.** Prepare a candidate token pool across the source shards and exclude external test proteins and close sequence matches. Calibrate on a seeded random sample of 100,000 eligible proteins. For each GPU count compute the single-pass budget using the slower aggregate rate, 10% headroom, 400 GPU-hours per arm and any calendar cap with per-segment queue delays. Choose the most proteins, breaking ties on projected elapsed calendar time. Walk the same seeded ordering and freeze the longest prefix with total cropped residues at or below that budget. Both arms use that manifest once. Compare the projected hours against the actual Slurm accounting when reporting results.
 
 **External validation.** The functional endpoints are the paired within-assay correlations on the prespecified full-context ProteinGym panel and EC-label retrieval on CLEAN New-392. Report the full-context activity subset separately. DeepLoc HPA measures localization using a fixed linear probe, and TAPE supplies a remote-fold positive control. See the [deployment recipe](README.md) for assay-panel counts, exclusions, windowed analyses, the sequence-similarity baseline, and comparison commands.
 
@@ -86,11 +86,14 @@ Reviewed the complete tracked tree on its only remote branch, commit `be678fea48
 | Foldseek, structure teacher and coordinate parsing | The existing worker uses structure record indexes and the private teacher vocabulary, then takes a minimum common length. The pilot fixes the published token mapping and joins complete AA identity before cropping. |
 | Model, losses, trainer and resume | Keep the 100M preset's encoder dimensions, learned positions and symmetric low-rank distance head. Upstream has 115,669,163 parameters including compatibility heads. The standalone model has 114,046,504. Upstream loss construction runs an unmasked forward and a separate masked MLM forward. The pilot uses one pass and omits unused heads. Checkpoints use the standalone loader. |
 | Held-out validation, ProteinGym, MiniFold and CASP15 | The original contains useful downstream benchmarks. A fresh probe for each encoder avoids scoring an untrained structural head on the control. Keep the two-arm comparison primary and reserve external benchmarks for transfer. |
-| Tests, smoke builder, ROCm/Slurm, setup and packaging | All 13 original tests passed on CPU at the reviewed revision. The new kit has no import or install dependency on that checkout. Its one-GPU Slurm jobs fit within Anvil AI's published 48-hour job limit. |
+| Tests, smoke builder, ROCm/Slurm, setup and packaging | All 13 original tests passed on CPU at the reviewed revision. The new kit has no import or install dependency on that checkout. Each GPU training segment fits Anvil AI's published 48-hour job limit. Checkpoint chains cover the complete pass. |
 
 [Original repository at the reviewed commit](https://github.com/MichelNivard/RichPLMpipeline/tree/be678fea486fa28c26cde72cd852457c2c1bb6fb) · [Original scaling measurements](https://github.com/MichelNivard/RichPLMpipeline/blob/be678fea486fa28c26cde72cd852457c2c1bb6fb/docs/SCALING.md) · [Anvil job limits](https://docs.rcac.purdue.edu/userguides/anvil/jobs/)
 
 ## Verification performed
+
+- Checked the dense 3Di target at every labeled crop position. On the real single-shard training sample of 19,052 proteins, fitting a modal 3Di state per amino-acid type gave 40.1% mean per-protein accuracy on the 474 published validation chains. Predicting the single most common training state gave 41.0%. The primary experiment fits both baselines again on its frozen production corpus.
+- Checked the distributed loss and all parameter gradients against the single-batch reference on CPU, including four-way splits with empty ranks and incomplete geometry. A Slurm dry run verified the 20 GPU-hour calibration envelope, all three production chains, and idempotent resubmission. The two-process CPU integration test requires local Gloo sockets, unavailable in the development sandbox. H100/NCCL scaling and node-level resume remain cluster checks.
 
 - Verified the pinned public test, validation and one training Parquet shard against the publisher's LFS digests. Packed 20,000 distinct proteins: 19,052 train, 474 validation and 474 test. The training sample contained 4,182,557 retained residues, mean 219.5.
 - Inspected a contiguous sample of 12,847 native Foldcomp records from the actual companion training archive. Found 1,856 exact full-sequence matches in the partial token cohort, of which 1,844 retained confident long-range eligibility. The files are ordered and the cohort covers only one training shard. These counts verify the join, not population coverage or transfer speed.
