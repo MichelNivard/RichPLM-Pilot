@@ -214,6 +214,41 @@ def main():
             assert max(choice["projected_hours_by_arm"].values()) <= 0.25
             if args:
                 assert max(choice["projected_calendar_hours_by_arm"].values()) <= 0.005 * 24
+        # A speedup must pay for a fresh compilation on each Slurm segment.
+        compiled = layouts / "gpu-1-compiled"
+        shutil.copytree(layouts / "gpu-1", compiled)
+        (layouts / "layouts.txt").write_text("1 1-compiled")
+        for arm in ("mlm", "joint"):
+            log = compiled / arm / "steps.jsonl"
+            rows = [json.loads(line) for line in log.read_text().splitlines()]
+            log.write_text(
+                "".join(json.dumps({**row, "tokens_s": 2 * row["tokens_s"]}) + "\n" for row in rows)
+            )
+        for warmup, wins in ((10, True), (600, False)):
+            for arm in ("mlm", "joint"):
+                record = compiled / arm / "calibration.json"
+                rate = json.loads((record.parent / "steps.jsonl").read_text().splitlines()[0])[
+                    "tokens_s"
+                ]
+                data = json.loads(record.read_text())
+                data.update(compile=True, tokens=700, elapsed_seconds=warmup + 700 / rate)
+                record.write_text(json.dumps(data))
+            target = root / f"choice-{warmup}"
+            run(
+                "cohort",
+                pool,
+                screen,
+                target,
+                "--calibration",
+                layouts,
+                "--hours-per-arm",
+                0.25,
+                "--efficiency",
+                1,
+            )
+            choice = json.loads((target / "manifest.json").read_text())["selection"]
+            assert choice["settings"]["compile"] is wins
+            assert max(choice["projected_hours_by_arm"].values()) <= 0.25
         from batches import Corpus
 
         prod_geo = prod / "geometry"
@@ -295,7 +330,10 @@ def main():
         with (bundle / "external_results.csv").open() as f:
             assert {r["task"] for r in csv.DictReader(f)} == {"ec", "dms", "loc", "tape"}
         report = (bundle / "report.md").read_text()
-        assert "| Sequence only | 1.00 |" in report and "| Sequence + structure + CS219 | 1.50 |" in report
+        assert (
+            "| Sequence only | 1.00 |" in report
+            and "| Sequence + structure + CS219 | 1.50 |" in report
+        )
         d = json.loads((root / "dms.report").read_text())
         assert set(d) == {"full", "one_window", "multi_window", "full_activity"}
         assert all(math.isfinite(r["difference"]) for r in d.values())

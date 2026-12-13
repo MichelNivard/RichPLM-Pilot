@@ -171,7 +171,9 @@ def main():
         geom=sha256(a.geometry / "manifest.json"),
         train_position=ck["position"],
         training_stream={
-            key: ck["signature"][key] for key in ("seed", "batch", "tokens", "pack", "geo")
+            key: ck["signature"][key]
+            for key in ("seed", "batch", "tokens", "pack", "geo", "compile")
+            if key in ck["signature"]
         },
         arm=ck["signature"]["arm"],
         training_loss_version=ck["signature"].get("loss_version", 1),

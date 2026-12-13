@@ -109,7 +109,9 @@ def main():
         task=a.task,
         arm=sig["arm"],
         position=ck["position"],
-        training_stream={k: sig[k] for k in ("pack", "geo", "seed", "batch", "tokens")},
+        training_stream={
+            k: sig[k] for k in ("pack", "geo", "seed", "batch", "tokens", "compile") if k in sig
+        },
         catalog=catalog_hash,
         checkpoint=sha256(a.checkpoint),
         baseline=sha256(a.baseline) if a.task == "ec" else None,

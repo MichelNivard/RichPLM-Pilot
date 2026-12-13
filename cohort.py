@@ -15,8 +15,8 @@ from fetch import sha256
 from protocol import CS219_STATES, pack_loss_version, residue_histogram
 
 
-def measured_budget(calibration, source, hours, efficiency, active_hours, loss_version):
-    rates = {}
+def measured_budget(calibration, source, hours, efficiency, active_hours, loss_version, chunk):
+    rates, overhead = {}, {}
     signatures = []
     for arm in ("mlm", "joint"):
         folder = calibration / arm
@@ -34,7 +34,16 @@ def measured_budget(calibration, source, hours, efficiency, active_hours, loss_v
         rates[arm] = steady_rate(folder / "steps.jsonl")
         if not math.isfinite(rates[arm]) or rates[arm] <= 0:
             raise ValueError("invalid calibration rate")
+        # Steady rates omit warmup. Reserve the measured excess time once per
+        # Slurm segment, since the next node may have a cold compiler cache.
+        overhead[arm] = 0.0
+        if "tokens" in record:
+            excess = record["elapsed_seconds"] - record["tokens"] / rates[arm]
+            overhead[arm] = max(0.0, excess / 3600)
+            if overhead[arm] >= chunk:
+                raise ValueError("calibration overhead exceeds the requested segment length")
         settings = {k: record[k] for k in ("pack", "geo", "batch", "loss_version", "gpu")}
+        settings["compile"] = record.get("compile", False)
         settings["gpus"] = int(record.get("gpus", 1))
         if settings["gpus"] not in (1, 2, 4):
             raise ValueError("unrecognized calibration layout")
@@ -43,8 +52,17 @@ def measured_budget(calibration, source, hours, efficiency, active_hours, loss_v
         raise ValueError("mismatched calibration settings")
     gpus = signatures[0]["gpus"]
     elapsed = min(hours / gpus, active_hours)
-    return math.floor(3600 * elapsed * efficiency * min(rates.values())), dict(
-        rates=rates, hours_per_arm=hours, efficiency=efficiency, settings=signatures[0]
+    whole, tail = divmod(elapsed, chunk)
+    budget = min(
+        rate * (whole * (chunk - overhead[arm]) + max(0, tail - overhead[arm]))
+        for arm, rate in rates.items()
+    )
+    return math.floor(3600 * efficiency * budget), dict(
+        rates=rates,
+        overhead_hours_per_segment=overhead,
+        hours_per_arm=hours,
+        efficiency=efficiency,
+        settings=signatures[0],
     )
 
 
@@ -188,7 +206,7 @@ def main():
         p.error("a training deadline must be positive and finite")
     deadline = 24 * a.wall_days if a.wall_days is not None else math.inf
     # For each possible number of reservations, deduct that many queue waits.
-    # The 10% throughput margin already includes startup, resume and final saves.
+    # measured_budget also deducts observed startup overhead from each segment.
     available = max(
         0,
         max(
@@ -239,14 +257,22 @@ def main():
         alternatives = []
         for path in paths:
             budget, measured = measured_budget(
-                path, source, a.hours_per_arm, a.efficiency, available, loss_version
+                path, source, a.hours_per_arm, a.efficiency, available, loss_version, a.chunk_hours
             )
+            if requested.exists():
+                label = str(measured["settings"]["gpus"])
+                if measured["settings"]["compile"]:
+                    label += "-compiled"
+                if path.name != "gpu-" + label:
+                    raise ValueError("calibration folder and measured execution mode disagree")
             n = int(np.searchsorted(cumulative, budget, side="right"))
             total = int(cumulative[n - 1]) if n else 0
             gpus = measured["settings"]["gpus"]
-            wall = {
-                arm: total / (3600 * a.efficiency * rate) for arm, rate in measured["rates"].items()
-            }
+            wall = {}
+            for arm, rate in measured["rates"].items():
+                work = total / (3600 * a.efficiency * rate)
+                overhead = measured["overhead_hours_per_segment"][arm]
+                wall[arm] = work + math.ceil(work / (a.chunk_hours - overhead)) * overhead
             alternatives.append(
                 dict(
                     proteins=n,
@@ -261,7 +287,10 @@ def main():
                     **measured,
                 )
             )
-        settings = [{k: v for k, v in x["settings"].items() if k != "gpus"} for x in alternatives]
+        settings = [
+            {k: v for k, v in x["settings"].items() if k not in ("gpus", "compile")}
+            for x in alternatives
+        ]
         if any(s != settings[0] for s in settings):
             raise ValueError(
                 "layouts must use the same calibration sample, GPU type and global batch"

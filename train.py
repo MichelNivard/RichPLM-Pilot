@@ -46,6 +46,11 @@ def main():
     )
     parser.add_argument("--pairs", type=int, default=256, help="proposals per crop in sampled mode")
     parser.add_argument("--device", default="cuda")
+    parser.add_argument(
+        "--compile",
+        action=argparse.BooleanOptionalAction,
+        help="compile the training encoder with TorchInductor (production follows calibration)",
+    )
     parser.add_argument("--tiny", action="store_true", help="integration fixture architecture")
     parser.add_argument("--save-every", type=int, default=500)
     parser.add_argument("--log-every", type=int, default=50)
@@ -90,6 +95,10 @@ def main():
         if data.loss_version >= 4 and args.arm not in ("mlm", "joint"):
             parser.error("UniRef30 production uses only the matched mlm and joint arms")
         expected = selection["settings"]
+        compiled = expected.get("compile", False)
+        if args.compile is not None and args.compile != compiled:
+            parser.error("production requires the execution mode chosen by calibration")
+        args.compile = compiled
         if (
             args.tokens != manifest["splits"]["train"]["tokens"]
             or args.padded_tokens != expected["batch"]
@@ -119,6 +128,10 @@ def main():
         pack=sha256(args.pack / "manifest.json"),
         geo=sha256(args.geometry / "manifest.json") if args.geometry else None,
     )
+    # Omit the key for eager runs to preserve old checkpoints and validation curves.
+    if args.compile:
+        signature["compile"] = True
+        model.compile_encoder()
     distributed = None
     if world > 1:
         signature["world_size"] = world
@@ -207,6 +220,7 @@ def main():
             dist.destroy_process_group()
         return
     initial_step = step
+    initial_tokens = tokens
     mark, previous_tokens = time.monotonic(), tokens
     while tokens < args.tokens:
         for index, rows in enumerate(data.batches(args.seed, epoch, args.padded_tokens)):
@@ -296,6 +310,8 @@ def main():
                         gpus=world,
                         gpu=torch.cuda.get_device_name(device) if use_cuda else "CPU",
                         tiny=args.tiny,
+                        compile=bool(args.compile),
+                        tokens=tokens - initial_tokens,
                         batch=args.padded_tokens,
                         loss_version=signature["loss_version"],
                         distance_mode=distance_mode,

@@ -18,27 +18,30 @@ submit() {
     shift
     sbatch --parsable -A "$account" --time="$minutes" --gpus-per-node="$GPUS" \
       --mem="$((48 * GPUS))G" --cpus-per-task="$((6 * GPUS))" \
-      --job-name="rplm-$MODE-${GPUS}g-$ARM" --output="$RUNS/%x-%j.log" "$@" "$KIT/anvil.sbatch"
+      --job-name="rplm-$MODE-${GPUS}g${variant:-}-$ARM" --output="$RUNS/%x-%j.log" "$@" "$KIT/anvil.sbatch"
 }
 export ARM GPUS TOKENS CHUNK_MINUTES
 case "$MODE" in
     calibrate)
         read -r -a layouts <<< "${LAYOUTS:-1 2 4}"
         declare -A seen=()
-        for GPUS in "${layouts[@]}"; do
-            [[ "$GPUS" =~ ^(1|2|4)$ && -z "${seen[$GPUS]:-}" ]] || { echo "Use distinct layouts from 1, 2, 4" >&2; exit 2; }
-            seen[$GPUS]=1
+        export CAL_LAYOUT
+        for CAL_LAYOUT in "${layouts[@]}"; do
+            [[ "$CAL_LAYOUT" =~ ^(1|2|4)(-compiled)?$ && -z "${seen[$CAL_LAYOUT]:-}" ]] || { echo "Use distinct layouts from 1, 2, 4, optionally suffixed with -compiled" >&2; exit 2; }
+            seen[$CAL_LAYOUT]=1
         done
         # The catalog of requested layouts also prevents choosing from a half-complete race.
         mkdir -p "$RUNS/calibrate"
         (set -C; echo "${layouts[*]}" > "$RUNS/calibrate/layouts.txt") || { echo "Use a fresh calibration directory" >&2; exit 2; }
         export TOKENS=1000000000000
-        for GPUS in "${layouts[@]}"; do
+        for CAL_LAYOUT in "${layouts[@]}"; do
+            GPUS="${CAL_LAYOUT%-compiled}"
+            variant="${CAL_LAYOUT#$GPUS}"
             minutes=$((600 / ${#layouts[@]} / GPUS))
             CHUNK_MINUTES=$((minutes - 5))
             for ARM in mlm joint; do
                 jid=$(submit "$minutes")
-                echo "calibrate $ARM ${GPUS} GPU(s): $jid"
+                echo "calibrate $ARM $CAL_LAYOUT: $jid"
             done
         done ;;
     train)

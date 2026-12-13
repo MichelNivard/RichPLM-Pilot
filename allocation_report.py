@@ -346,7 +346,10 @@ def main():
             "",
         ]
     text += [
-        f"Training pack SHA-256 `{signature['pack']}`. Training seed `{signature['seed']}`.",
+        (
+            f"Training pack SHA-256 `{signature['pack']}`. Training seed `{signature['seed']}`. "
+            f"Encoder training used {'TorchInductor' if signature.get('compile') else 'eager PyTorch'}."
+        ),
         "",
     ]
     (out / "report.md").write_text("\n".join(text))

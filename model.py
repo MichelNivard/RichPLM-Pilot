@@ -46,11 +46,21 @@ class ProteinTransformer(nn.Module):
         nn.init.zeros_(self.distance_relpos_bias.weight)
         if cs219:
             self.cs219 = nn.Linear(d, CS219_STATES)
+        self._compiled_encode = None
 
-    def forward(self, ids, valid, *, objectives=(), return_hidden=True):
+    def compile_encoder(self):
+        # Compile a bound function so the checkpoint still contains the original
+        # module names. Leave validation, task heads, losses and DDP eager.
+        self._compiled_encode = torch.compile(self.encode, backend="inductor")
+
+    def encode(self, ids, valid):
         pos = torch.arange(ids.size(1), device=ids.device)
         h = self.token_emb(ids) + self.pos_emb(pos)
-        h = self.norm(self.encoder(h, src_key_padding_mask=~valid))
+        return self.norm(self.encoder(h, src_key_padding_mask=~valid))
+
+    def forward(self, ids, valid, *, objectives=(), return_hidden=True):
+        encode = self._compiled_encode if self.training else None
+        h = (encode or self.encode)(ids, valid)
         out = {"aa_logits": self.aa(h)}
         if return_hidden:
             out["hidden"] = h

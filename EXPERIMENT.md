@@ -53,7 +53,7 @@ For a cheaper approximation, `--distance-mode sampled` draws 256 unordered pair 
 |---|---:|---|
 | MLM baseline | 400 h | One whole pass over the shared training split |
 | Joint model | 400 h | Identical data and initialization |
-| Calibration and sizing | 20 h | Test 1, 2 and 4 H100s per arm on a shared sample and divide the same 20 GPU-hours among those jobs. |
+| Calibration and sizing | 20 h | Compare eager and compiled PyTorch on 1, 2 and 4 H100s per arm, splitting 20 GPU-hours across all trials. |
 | Evaluation | 120 h | Held-out masked AA and shared frozen probes first, external experimental transfer next |
 | Recovery or confirmatory work | 60 h | Cover interruptions or a matched short-seed replication following the primary result |
 | **Total** | **1,000 h** | These are spending ceilings. Surplus can stay unspent. |
@@ -66,7 +66,7 @@ At mean retained length 220, one full 5M pass is approximately 1.10B real residu
 | 2,000 residues/s | 2.592B | Approximately 11.8M distinct training proteins |
 | 2,550 residues/s | 3.305B | Approximately 15M if the screened pool is large enough |
 
-**Decision rule.** Prepare a candidate token pool across the source shards and exclude external test proteins and close sequence matches. Calibrate on a seeded random sample of 100,000 eligible proteins. For each GPU count compute the single-pass budget using the slower aggregate rate, 10% headroom, 400 GPU-hours per arm and any calendar cap with per-segment queue delays. Choose the most proteins, breaking ties on projected elapsed calendar time. Walk the same seeded ordering and freeze the longest prefix with total cropped residues at or below that budget. Both arms use that manifest once. Compare the projected hours against the actual Slurm accounting when reporting results.
+**Decision rule.** Prepare a candidate token pool across the source shards and exclude external test proteins and close sequence matches. Calibrate on a seeded random sample of 100,000 eligible proteins. For each GPU count and execution mode, compute the residue budget of each arm using measured steady throughput, observed startup overhead per segment, 10% headroom, 400 GPU-hours per arm and any calendar cap with per-segment queue delays. Use the smaller of the two budgets. Both arms share the chosen execution mode and GPU count. Choose the most proteins, breaking ties on projected elapsed calendar time. Walk the same seeded ordering and freeze the longest prefix with total cropped residues at or below that budget. Both arms use that manifest once. Compare the projected hours against the actual Slurm accounting when reporting results.
 
 **Evidence for a larger allocation.** Compare validation masked-AA loss on identical held-out positions at matched cumulative training residues. Record initialization, 1%, 2%, and 5% increments through the final complete pass. Use the paired protein bootstrap for pointwise intervals on the difference. Present the final external transfer scores alongside these curves and the actual training GPU-hours from Slurm. Equivalent validation MLM loss alongside better external performance would support a transfer benefit even without a sequence-prediction gain. This pilot compares objectives at one model size and training seed.
 

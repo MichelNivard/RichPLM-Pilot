@@ -79,11 +79,26 @@ source .venv/bin/activate
 python -m pip install -r requirements-train.txt -r requirements-external.txt
 account=YOUR_SLURM_ACCOUNT
 export PADDED_TOKENS=8192 DISTANCE_MODE=full TRAIN_PASSES=1
-bash submit.sh calibrate "$account" "$cal" "$calgeo" "$runs"
+LAYOUTS="1 1-compiled 2 2-compiled 4 4-compiled" \
+    bash submit.sh calibrate "$account" "$cal" "$calgeo" "$runs"
 squeue -u "$USER"
 ```
 
-Calibration spends at most **20 H100-hours across both arms and all GPU counts**. The default tests 1, 2 and 4 H100s per arm on a single node. Each arm gets 200, 100 and 50 wall minutes respectively. The final five minutes of each reservation are available for checkpointing. All six jobs use the same calibration sample, the same global batch of 8,192 padded tokens and the production architecture. Each writes its measured **aggregate** nonpadding residues per second. Production starts afresh. Run fresh calibration for the five-term objective (v4). The planner rejects rates measured with older objectives or a different snapshot. Set `LAYOUTS="1 2"` before submission to compare only those layouts, or `LAYOUTS=1` for the original two ten-hour jobs. Use a fresh calibration directory for each comparison.
+**Training uses native PyTorch.** Both arms use BF16 autocast on CUDA, fused AdamW, length buckets to limit padding, and DistributedDataParallel with NCCL on multi-GPU jobs. The `-compiled` option applies [`torch.compile`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html) with TorchInductor to the shared encoder during training. The classifiers, distance losses, distributed reductions, validation and external evaluation stay in eager mode. Both paths save standard PyTorch weights.
+
+**Test compilation within 20 H100-hours.** The command above compares eager and compiled execution at 1, 2 and 4 H100s for each arm. These are short trials. Only two production models train, both from scratch. Each trial uses the same calibration sample and 8,192 padded tokens per global batch. The last five minutes of each reservation are for checkpointing.
+
+| GPUs per job | Minutes per job | Jobs across modes and arms | GPU-minutes |
+|---:|---:|---:|---:|
+| 1 | 100 | 4 | 400 |
+| 2 | 50 | 4 | 400 |
+| 4 | 25 | 4 | 400 |
+
+Choose the layouts **before** submitting. Without `LAYOUTS`, the launcher retains the original eager-only trial on 1, 2 and 4 GPUs. Set `LAYOUTS="2 2-compiled"` to spend the same budget comparing both modes on two GPUs per arm. Use a fresh calibration directory for each comparison. For a direct run outside Slurm, `train.py --compile` enables compilation. Production automatically uses the mode in the selected manifest, including after a restart.
+
+Compilation takes time and a new batch shape can trigger another compilation. The planner records steady nonpadding residues per second for each arm. It estimates overhead as elapsed time minus the time those residues would take at steady speed, floored at zero. It reserves that overhead for each production segment in case the next node has a cold cache. The existing 10% margin covers further variability. Keep the same PyTorch and CUDA environment for calibration and production.
+
+The planner requires completed, matched trials for the requested layouts, snapshot and five-term objective. If compilation fails on the cluster, you can still use a completed eager pair without spending more GPU-hours. In step 4, pass `--calibration "$runs/calibrate/gpu-1"` to select the single-GPU eager results alone, or point to another completed pair.
 
 **Anvil wall time and billing.** The `ai` partition offers up to 48 hours per job on shared nodes containing four 80 GB H100s each. One H100 is a valid request. The launcher reserves six CPU cores and 48 GB host memory per GPU. Both arms are independent and can run concurrently. At the full 400 GPU-hours **per arm**, their overlapping training times would be:
 
@@ -120,7 +135,7 @@ print("Actual coordinate coverage", geo["coverage"])
 PYCODE
 ```
 
-By default the planner selects the layout that fits the most distinct proteins under 400 GPU-hours per arm. If two layouts cover the same corpus it chooses the shorter projected calendar time. Each layout uses the slower arm's measured aggregate throughput, divided by its GPU count to get throughput per billed GPU-hour, with 10% headroom. It walks the same random order and sums actual cropped lengths. Both arms then read the same frozen manifest once. The manifest includes protein and residue counts, row hashes, the chosen GPU count and the wall time and GPU-hours for every alternative.
+By default the planner selects the layout that fits the most distinct proteins under 400 GPU-hours per arm. If two layouts cover the same corpus it chooses the shorter projected calendar time. For each combination of GPU count and execution mode, the arm with the smaller usable residue budget sets the limit. It walks the same random order and sums actual cropped lengths. Both arms then read the same frozen manifest once. The manifest includes protein and residue counts, row hashes, the chosen GPU count, the `settings.compile` flag and the wall time and GPU-hours for every alternative.
 
 **If you have a deadline**, use this command *in place of* the first `cohort.py` production command above. The example allows 14 calendar days from training submission and assumes 12 hours in queue before each segment on the critical path. Substitute estimates from your allocation. Calibration, CPU staging and downstream evaluation take additional time. The assumed wait is a scenario input. Slurm controls the actual start times.
 
