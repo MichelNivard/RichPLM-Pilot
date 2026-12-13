@@ -1,5 +1,6 @@
 """Offline CPU integration test. Generates disposable peptide geometry to test the wiring."""
 
+import hashlib
 import itertools
 import json
 import math
@@ -16,10 +17,61 @@ import pyarrow.parquet as pq
 import torch
 from geometry import AA3
 from evaluate import Probe
-from objectives import LONG_RANGE, LOSS_VERSION, full_errors, protein_mean
+from objectives import LONG_RANGE, full_errors, protein_mean
 from pack import PROST
 
 HERE = Path(__file__).resolve().parent
+
+
+def uniref_fixture(root):
+    """Make one offline shard with both holdouts, cropped chains and missing labels."""
+    from fetch import sha256
+    from pack import AA
+    from uniref import build_pool
+
+    rng = np.random.default_rng(42)
+    sequences = ["".join(rng.choice(list(AA), size=32 + n % 24)) for n in range(48)]
+    sequences.append("".join(rng.choice(list(AA), size=700)))
+    needed = {0, 1}
+    alphabet = bytes(ord(AA[i % 20]) for i in range(256))
+    while needed:
+        seq = rng.bytes(40).translate(alphabet).decode()
+        bucket = int(hashlib.sha256(seq.encode()).hexdigest()[:16], 16) % 10000
+        if bucket in needed:
+            sequences.append(seq)
+            needed.remove(bucket)
+    lengths = [len(seq) for seq in sequences]
+    shard = root / "part-000001.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "sequence": sequences,
+                "sequence_sha256": [hashlib.sha256(seq.encode()).hexdigest() for seq in sequences],
+                "length": lengths,
+                "three_di": pa.array(
+                    [[20] + [i % 20 for i in range(1, n)] for n in lengths], pa.list_(pa.uint8())
+                ),
+                "cs219": pa.array(
+                    [[219] + [(i - 1) % 219 for i in range(1, n)] for n in lengths],
+                    pa.list_(pa.uint8()),
+                ),
+                "ca_xyz": pa.array(
+                    [rng.normal(size=(n, 3)).tolist() for n in lengths],
+                    pa.list_(pa.list_(pa.float32(), 3)),
+                ),
+                "plddt": pa.array(
+                    [[69.9, 70] + [90] * (n - 2) for n in lengths], pa.list_(pa.float32())
+                ),
+            }
+        ),
+        shard,
+    )
+    pool = root / "pool"
+    pool.mkdir()
+    build_pool(
+        root, pool, "fixture", [dict(name=shard.name, rows=len(lengths), sha256=sha256(shard))]
+    )
+    return pool
 
 
 def fixture(root):
@@ -191,7 +243,7 @@ def main():
         assert base["position"] == resumed["position"] == whole["position"]
         assert resumed["position"][1] == tokens and resumed["position"][4] == 2 * train["rows"]
         assert resumed["signature"]["distance_mode"] == "full"
-        assert resumed["signature"]["loss_version"] == LOSS_VERSION
+        assert resumed["signature"]["loss_version"] == 3  # Original ProstT5 fixture
         for line in (root / "joint/steps.jsonl").read_text().splitlines():
             entry = json.loads(line)
             expected = sum(entry[k] for k in ("mlm", "3di", "distance_global", "distance_long")) / 4

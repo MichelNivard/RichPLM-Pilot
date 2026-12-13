@@ -1,4 +1,4 @@
-"""Paired bootstrap of experiment contrasts over the published holdout representatives."""
+"""Paired bootstrap of experiment contrasts over the held-out representatives."""
 
 import argparse
 import csv
@@ -45,7 +45,12 @@ def main():
     ):
         raise ValueError("unmatched evaluation cases")
     rng = np.random.default_rng(2026)
-    for metric in ("contact_precision", "ss_accuracy", "nll_sum"):
+    if ("cs219_accuracy" in b[0]) != ("cs219_accuracy" in j[0]):
+        raise ValueError("unmatched CS219 probe configuration")
+    metrics = ["contact_precision", "ss_accuracy", "nll_sum"]
+    if "cs219_accuracy" in b[0]:
+        metrics.append("cs219_accuracy")
+    for metric in metrics:
         shared = [(x, y) for x, y in zip(b, j) if x[metric] and y[metric]]
         if not shared:
             print(f"{metric}: no jointly scorable proteins")

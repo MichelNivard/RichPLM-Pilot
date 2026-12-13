@@ -12,31 +12,47 @@ from batches import Corpus
 from model import load_checkpoint_model
 from objectives import LONG_RANGE, distance_scores, full_distance
 from torch import nn
-from protocol import residue_histogram
+from protocol import CS219_STATES, residue_histogram
 from validation import MaskedPanel, SEED
 
 
 class Probe(nn.Module):
-    def __init__(self, width):
+    def __init__(self, width, *, cs219=False):
         super().__init__()
         self.pair_rank = 32
         self.distance_left_head = nn.Linear(width, 32)
         self.distance_right_head = nn.Linear(width, 32)
         self.distance_relpos_bias = nn.Embedding(512, 1)
         nn.init.zeros_(self.distance_relpos_bias.weight)
-        self.ss = nn.Linear(width, 20)
+        self.heads = nn.ModuleDict({"ss": nn.Linear(width, 20)})
+        if cs219:
+            self.heads["cs219"] = nn.Linear(width, CS219_STATES)
+
+
+def probe_batch(data, rows, device):
+    batch = data.get(rows, True, True, device, want_cs219=data.loss_version >= 4)
+    aa, good, ss, xyz = batch[:4]
+    labels = {"ss": ss}
+    if data.loss_version >= 4:
+        labels["cs219"] = batch[4]
+    return aa, good, labels, xyz
 
 
 def probe_fit(model, probe, data, steps, seed, device):
+    if not (data.ptr >= 0).any():
+        raise ValueError("no training crops with confident coordinates for the probe")
     opt = torch.optim.AdamW(probe.parameters(), lr=0.001)
     step = epoch = 0
     while step < steps:
         for rows in data.batches(seed, epoch, 2048, geom_only=True):
-            aa, good, ss, xyz = data.get(rows, True, True, device)
+            aa, good, labels, xyz = probe_batch(data, rows, device)
             with torch.no_grad():
                 hidden = model(aa, good)["hidden"]
-            dist, _ = full_distance(probe, hidden, xyz, good)
-            loss = dist + F.cross_entropy(probe.ss(hidden).transpose(1, 2), ss, ignore_index=-100)
+            loss, _ = full_distance(probe, hidden, xyz, good)
+            for name, head in probe.heads.items():
+                target = labels[name].flatten()
+                ce = F.cross_entropy(head(hidden).flatten(0, 1), target, reduction="sum")
+                loss = loss + ce / (target != -100).sum().clamp_min(1)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
@@ -46,34 +62,47 @@ def probe_fit(model, probe, data, steps, seed, device):
         epoch += 1
 
 
-def residue_baseline(pack, train, device):
-    counts = json.loads((pack / "manifest.json").read_text()).get("train_aa_3di_counts")
+def residue_baseline(pack, train, device, name):
+    key = "3di" if name == "ss" else name
+    counts = json.loads((pack / "manifest.json").read_text()).get(f"train_aa_{key}_counts")
     if counts is None:  # Older packs lack the cached training-only table.
-        counts = np.zeros((20, 20), dtype=np.int64)
+        states, labels = (20, train.ss) if name == "ss" else (CS219_STATES, train.cs)
+        counts = np.zeros((20, states), dtype=np.int64)
         for start in range(0, len(train.aa), 1_000_000):
             block = slice(start, start + 1_000_000)
-            counts += residue_histogram(train.aa[block], train.ss[block])
+            counts += residue_histogram(train.aa[block], labels[block], states)
     counts = np.asarray(counts)
     states = np.where(counts.sum(1) > 0, counts.argmax(1), counts.sum(0).argmax())
     return torch.as_tensor(states, device=device), int(counts.sum(0).argmax())
 
 
 @torch.inference_mode()
-def score(model, probe, data, panel, nll_sums, device, aa_baseline, majority_state):
+def score(model, probe, data, panel, nll_sums, device, baselines):
     for row in range(len(data.length)):
-        aa, good, ss, xyz = data.get(np.array([row]), True, True, device)
+        aa, good, labels, xyz = probe_batch(data, np.array([row]), device)
         hidden = model(aa, good)["hidden"]
+
         result = dict(
             row=row,
             n=int(good.sum()),
             masked=int(panel.counts[row]),
             nll_sum=float(nll_sums[row]),
-            ss_majority_accuracy=(ss[good] == majority_state).float().mean().item(),
-            ss_aa_only_accuracy=(aa_baseline[aa[good]] == ss[good]).float().mean().item(),
-            ss_accuracy=(probe.ss(hidden).argmax(-1)[good] == ss[good]).float().mean().item(),
             contact_precision=None,
             tested_pairs=0,
         )
+        for name, head in probe.heads.items():
+            aa_baseline, majority = baselines[name]
+            use = good & (labels[name] != -100)
+            target = labels[name][use]
+            predictions = {
+                "majority_accuracy": majority,
+                "aa_only_accuracy": aa_baseline[aa[use]],
+                "accuracy": head(hidden).argmax(-1)[use],
+            }
+            for metric, pred in predictions.items():
+                result[f"{name}_{metric}"] = (
+                    (target == pred).float().mean().item() if target.numel() else None
+                )
         if data.ptr[row] >= 0:
             length = result["n"]
             pos = torch.arange(length, device=device)
@@ -115,13 +144,13 @@ def main():
         raise ValueError("checkpoint belongs to a different cohort")
     model.requires_grad_(False)
     torch.manual_seed(a.seed)
-    probe = Probe(model.preset.width).to(a.device)
     train = Corpus(a.pack, "train", a.geometry)
+    probe = Probe(model.preset.width, cs219=train.loss_version >= 4).to(a.device)
     probe_fit(model, probe, train, a.probe_steps, a.seed, a.device)
     data = Corpus(a.pack, a.split, a.geometry)
-    baseline = residue_baseline(a.pack, train, a.device)
+    baselines = {name: residue_baseline(a.pack, train, a.device, name) for name in probe.heads}
     panel = MaskedPanel(data, a.device, a.seed)
-    results = list(score(model, probe, data, panel, panel.score(model), a.device, *baseline))
+    results = list(score(model, probe, data, panel, panel.score(model), a.device, baselines))
     a.out.mkdir(parents=True, exist_ok=True)
     with (a.out / "proteins.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=results[0])
@@ -134,12 +163,6 @@ def main():
         proteins=len(results),
         scored_contacts=len(contacts),
         masked_nll=sum(r["nll_sum"] for r in results) / sum(r["masked"] for r in results),
-        macro_3di=np.mean([r["ss_accuracy"] for r in results]),
-        macro_3di_majority=np.mean([r["ss_majority_accuracy"] for r in results]),
-        macro_3di_aa_only=np.mean([r["ss_aa_only_accuracy"] for r in results]),
-        macro_3di_gain_over_aa_only=np.mean(
-            [r["ss_accuracy"] - r["ss_aa_only_accuracy"] for r in results]
-        ),
         macro_contact_precision=np.mean(contacts) if contacts else None,
         probe_steps=a.probe_steps,
         probe_distance_mode="full",
@@ -154,6 +177,16 @@ def main():
         training_loss_version=ck["signature"].get("loss_version", 1),
         checkpoint_sha256=sha256(a.checkpoint),
     )
+    for name in probe.heads:
+        key = "3di" if name == "ss" else name
+        labeled = [r for r in results if r[f"{name}_accuracy"] is not None]
+        summary[f"scored_{key}"] = len(labeled)
+        for suffix in ("", "_majority", "_aa_only"):
+            values = [r[f"{name}{suffix}_accuracy"] for r in labeled]
+            summary[f"macro_{key}{suffix}"] = float(np.mean(values)) if values else None
+        summary[f"macro_{key}_gain_over_aa_only"] = (
+            summary[f"macro_{key}"] - summary[f"macro_{key}_aa_only"] if labeled else None
+        )
     (a.out / "summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary))
 

@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass
 
 import torch
 from torch import nn
+from protocol import CS219_STATES
 
 
 @dataclass(frozen=True)
@@ -19,7 +20,7 @@ class Preset:
 
 
 class ProteinTransformer(nn.Module):
-    def __init__(self, preset):
+    def __init__(self, preset, *, cs219=True):
         super().__init__()
         self.preset = preset
         d = preset.width
@@ -43,6 +44,8 @@ class ProteinTransformer(nn.Module):
         self.distance_right_head = nn.Linear(d, preset.rank)
         self.distance_relpos_bias = nn.Embedding(512, 1)
         nn.init.zeros_(self.distance_relpos_bias.weight)
+        if cs219:
+            self.cs219 = nn.Linear(d, CS219_STATES)
 
     def forward(self, ids, valid, *, objectives=(), return_hidden=True):
         pos = torch.arange(ids.size(1), device=ids.device)
@@ -53,11 +56,15 @@ class ProteinTransformer(nn.Module):
             out["hidden"] = h
         if "3di" in objectives:
             out["three_di_logits"] = self.three_di(h)
+        if "cs219" in objectives:
+            out["cs219_logits"] = self.cs219(h)
         return out
 
 
 def load_checkpoint_model(path, device):
     ck = torch.load(path, map_location="cpu", weights_only=False)
-    model = ProteinTransformer(Preset(**ck["architecture"]))
+    model = ProteinTransformer(
+        Preset(**ck["architecture"]), cs219="cs219.weight" in ck["model_state_dict"]
+    )
     model.load_state_dict(ck["model_state_dict"])
     return model.to(device).eval(), ck

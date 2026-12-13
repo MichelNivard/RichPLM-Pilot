@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from fetch import sha256
+from protocol import CS219_STATES, pack_loss_version
 
 
 class Corpus:
@@ -16,6 +17,11 @@ class Corpus:
         self.length = np.diff(self.off).astype(np.int32)
         self.aa = np.memmap(root / "aa.bin", mode="r", dtype=np.uint8)
         self.ss = np.memmap(root / "ss.bin", mode="r", dtype=np.uint8)
+        self.loss_version = pack_loss_version(json.loads((path / "manifest.json").read_text()))
+        if self.loss_version >= 4:
+            self.cs = np.memmap(root / "cs219.bin", mode="r", dtype=np.uint8)
+            if len(self.cs) != len(self.aa):
+                raise ValueError("incomplete CS219 track")
         if len(self.aa) != self.off[-1] or len(self.ss) != len(self.aa):
             raise ValueError("incomplete residue tracks")
         self.ptr = None
@@ -62,7 +68,7 @@ class Corpus:
         for k in order:
             yield rows_at(k)
 
-    def get(self, rows, want_ss, want_xyz, device):
+    def get(self, rows, want_ss, want_xyz, device, *, want_cs219=False):
         length = self.length[rows]
         pos = np.arange((length.max() + 7) // 8 * 8, dtype=np.int64)
         valid = pos < length[:, None]
@@ -71,11 +77,18 @@ class Corpus:
         def tensor(arr):
             return torch.from_numpy(arr).to(device)
 
+        def labels(track, states):
+            ids = track[idx].astype(np.int64)
+            ids[~valid | (ids >= states)] = -100
+            return tensor(ids)
+
         aa = tensor(np.where(valid, self.aa[idx], 21).astype(np.int64))
-        ss = tensor(np.where(valid, self.ss[idx].astype(np.int64), -100)) if want_ss else None
+        ss = labels(self.ss, 20) if want_ss else None
+        cs = labels(self.cs, CS219_STATES) if want_cs219 else None
         xyz = None
         if want_xyz:
             ptr = self.ptr[rows, None]
             idx = np.where(valid & (ptr >= 0), ptr + pos, 0)
             xyz = tensor(np.where((valid & (ptr >= 0))[:, :, None], self.xyz[idx], np.nan))
-        return aa, tensor(valid), ss, xyz
+        batch = aa, tensor(valid), ss, xyz
+        return (*batch, cs) if want_cs219 else batch

@@ -6,13 +6,13 @@ from objectives import LOSS_VERSION, step_loss
 
 
 class ShardedObjective(torch.nn.Module):
-    def __init__(self, encoder, args, rank, world):
+    def __init__(self, encoder, args, rank, world, loss_version=LOSS_VERSION):
         super().__init__()
         self.encoder = encoder
         self.arm = args.arm
         self.seed = args.seed
         self.pairs = args.pairs
-        self.loss_version = LOSS_VERSION
+        self.loss_version = loss_version
         self.shard = rank, world
 
     def forward(self, batch, step):

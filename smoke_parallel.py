@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import torch
-from smoke import fixture
+from smoke import uniref_fixture
 
 HERE = Path(__file__).resolve().parent
 
@@ -32,9 +32,22 @@ def check_gradients():
         xyz = torch.randn(nrows, 32, 3)
         xyz[1::2] = torch.nan
         xyz[2::3, 10:] = torch.nan
-        batch = aa, valid, aa.masked_fill(~valid, -100), xyz
+        cs = torch.randint(0, 219, aa.shape).masked_fill(~valid, -100)
+        cs[1::2] = -100
+        cs[0, :3] = torch.tensor([0, 218, -100])
+        batch = aa, valid, aa.masked_fill(~valid, -100), xyz, cs
+        # A CS219-only update must reach the trunk without passing through either other head.
+        prediction = model(aa, valid, objectives={"cs219"})["cs219_logits"]
+        assert prediction.shape == (*aa.shape, 219)
+        torch.nn.functional.cross_entropy(prediction.flatten(0, 1), cs.flatten()).backward()
+        assert model.cs219.weight.grad.norm() > 0 and model.token_emb.weight.grad.norm() > 0
+        assert model.aa.weight.grad is None and model.three_di.weight.grad is None
+        model.zero_grad(set_to_none=True)
         loss, reference = step_loss(model, batch, "joint", 7, 0, 64)
         assert reference["3di_labels"].item() == valid.sum().item()
+        assert reference["cs219_labels"] == (cs != -100).sum()
+        terms = ("mlm", "3di", "cs219", "distance_global", "distance_long")
+        torch.testing.assert_close(loss, sum(reference[k] for k in terms) / 5)
         _, legacy = step_loss(model, batch, "joint", 7, 0, 64, loss_version=2)
         assert 0 < legacy["3di_labels"] < reference["3di_labels"]
         # Changing a visible residue's structural label cannot change any encoder input or AA loss.
@@ -44,12 +57,22 @@ def check_gradients():
         i, j = (valid & ~masked).nonzero()[0].tolist()
         alt_ss = batch[2].clone()
         alt_ss[i, j] = (alt_ss[i, j] + 1) % 20
-        alt = aa, valid, alt_ss, xyz
+        alt = aa, valid, alt_ss, xyz, cs
         _, updated = step_loss(model, alt, "joint", 7, 0, 64)
         _, old_updated = step_loss(model, alt, "joint", 7, 0, 64, loss_version=2)
         assert reference["mlm"].item() == updated["mlm"].item()
         assert reference["3di"].item() != updated["3di"].item()
         assert legacy["3di"].item() == old_updated["3di"].item()
+        alt_cs = cs.clone()
+        i, j = (valid & ~masked & (cs != -100)).nonzero()[0].tolist()
+        alt_cs[i, j] = (alt_cs[i, j] + 1) % 219
+        _, updated = step_loss(model, (*batch[:4], alt_cs), "joint", 7, 0, 64)
+        assert reference["cs219"] != updated["cs219"]
+        for key in ("mlm", "3di", "distance_global", "distance_long"):
+            torch.testing.assert_close(reference[key], updated[key])
+        _, control = step_loss(model, batch, "mlm", 7, 0, 64)
+        assert set(control) == {"mlm", "total_loss"}
+        torch.testing.assert_close(control["mlm"], reference["mlm"])
         loss.backward()
         stats = []
         with (
@@ -88,7 +111,7 @@ def main():
         return
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
-        fixture(root)
+        pool = uniref_fixture(root)
         env = dict(
             os.environ,
             OMP_NUM_THREADS="1",
@@ -99,22 +122,16 @@ def main():
         def run(*args):
             subprocess.run([sys.executable, *map(str, args)], cwd=root, env=env, check=True)
 
-        run(HERE / "pack.py", "parquet", "pack", "--cap", 1000, "--partial-source")
-        run(
-            HERE / "geometry.py",
-            "pack",
-            "geo",
-            "--train-db",
-            "train",
-            "--valid-db",
-            "valid",
-            "--test-db",
-            "test",
-        )
+        import numpy as np
+        from cohort import materialize
+
+        pack = root / "pack"
+        pack.mkdir()
+        materialize(pool, pack, np.arange(48), {"kind": "calibration"})
         split = json.loads((root / "pack/manifest.json").read_text())["splits"]["train"]
         args = [
             "--geometry",
-            "geo",
+            "pack/geometry",
             "--tokens",
             split["tokens"],
             "--padded-tokens",

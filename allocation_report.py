@@ -42,7 +42,11 @@ def endpoint(runs, arm):
         split="valid",
         seed=meta["seed"],
         mask_hash=meta.get("mask_hash"),
-        signature={**meta["training_stream"], "arm": arm},
+        signature={
+            **meta["training_stream"],
+            "arm": arm,
+            "loss_version": meta.get("training_loss_version", 1),
+        },
         masked_by_protein=[int(r["masked"]) for r in rows],
         points=[
             dict(
@@ -113,7 +117,7 @@ def read_curves(runs):
     return stats[0], rows
 
 
-def plot(rows, out):
+def plot(rows, out, joint_label):
     tokens = np.array([r["training_residues"] for r in rows])
     divisor = 1e6 if max(tokens) >= 1e6 else 1
     x = tokens / divisor
@@ -122,7 +126,7 @@ def plot(rows, out):
     )
     for key, label, color in (
         ("mlm_nll", "Sequence only", "#3864a2"),
-        ("joint_nll", "Sequence + structure", "#b04c19"),
+        ("joint_nll", joint_label, "#b04c19"),
     ):
         a.plot(x, [r[key] for r in rows], marker="o", markersize=3.5, color=color, label=label)
     a.set_title("Masked amino-acid prediction on held-out proteins", loc="left")
@@ -265,9 +269,14 @@ def main():
     out = args.runs / ("allocation-curves" if args.curves_only else "allocation-report")
     out.mkdir(parents=True, exist_ok=True)
     table(out / "validation_loss.csv", curve)
-    plot(curve, out)
+    joint_label = "Sequence + structure"
+    if signature.get("loss_version", 1) >= 4:
+        joint_label += " + CS219"
+    plot(curve, out, joint_label)
     text = [
         "# RichPLM pilot allocation evidence",
+        "",
+        f"Both curves measure held-out masked amino-acid loss for **Sequence only** and **{joint_label}**.",
         "",
         f"The two encoders saw {last['training_proteins']:,} protein presentations and {last['training_residues']:,} residues per arm at the last shared measurement. The validation set contributed {last['masked_tokens']:,} selected amino acids across {last['validation_proteins']:,} proteins.",
         "",
@@ -288,7 +297,7 @@ def main():
             "| Arm | GPU-hours | Million training residues per GPU-hour |",
             "|---|---:|---:|",
         ]
-        for arm, name in zip(ARMS, ("Sequence only", "Sequence + structure")):
+        for arm, name in zip(ARMS, ("Sequence only", joint_label)):
             text.append(
                 f"| {name} | {totals[arm]:.2f} | {last['training_residues'] / 1e6 / totals[arm]:.3f} |"
             )

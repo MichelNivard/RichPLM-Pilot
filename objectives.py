@@ -1,4 +1,4 @@
-"""One AA-only forward, with masked residue labels and symmetric distance supervision."""
+"""One AA-only forward with independent residue heads and symmetric distances."""
 
 import math
 
@@ -120,7 +120,11 @@ def step_loss(
     loss_version=LOSS_VERSION,
     shard=None,
 ):
-    aa, valid, ss, xyz = batch
+    use_cs219 = arm == "joint" and loss_version >= 4
+    if use_cs219 and (len(batch) != 5 or batch[4] is None):
+        raise ValueError("the joint v4 objective requires aligned CS219 targets")
+    aa, valid, ss, xyz = batch[:4]
+    cs = batch[4] if use_cs219 else None
     gen = torch.Generator(device=aa.device).manual_seed(seed + step)
     inputs, selected = corrupt(aa, valid, gen)
     # Generate masks on the complete logical batch, then distribute whole proteins.
@@ -136,19 +140,25 @@ def step_loss(
             selected[rows],
         )
         ss = ss[rows] if ss is not None else None
+        cs = cs[rows] if cs is not None else None
         xyz = xyz[rows] if xyz is not None else None
         if start == stop:
             # Empty shards must take part in DDP with a finite, zero-weight forward.
             selected = torch.zeros_like(selected)
             if ss is not None:
                 ss = torch.full_like(ss, -100)
+            if cs is not None:
+                cs = torch.full_like(cs, -100)
             if xyz is not None:
                 xyz = torch.full_like(xyz, torch.nan)
     structural = arm != "mlm"
+    heads = {"3di"} if structural else set()
+    if use_cs219:
+        heads.add("cs219")
     output = model(
         inputs,
         valid,
-        objectives={"3di"} if structural else set(),
+        objectives=heads,
         return_hidden=arm == "joint",
     )
 
@@ -157,9 +167,8 @@ def step_loss(
     def label_ce(logits, labels, include, name):
         target = labels.masked_fill(~include, -100)
         weights[name] = (target != -100).sum()
-        return F.cross_entropy(logits.float().transpose(1, 2), target, reduction="sum") / weights[
-            name
-        ].clamp_min(1)
+        total = F.cross_entropy(logits.float().flatten(0, 1), target.flatten(), reduction="sum")
+        return total / weights[name].clamp_min(1)
 
     losses = {"mlm": label_ce(output["aa_logits"], aa, selected, "mlm")}
     counts = {}
@@ -167,6 +176,9 @@ def step_loss(
         structural_sites = valid if loss_version >= 3 else selected
         losses["3di"] = label_ce(output["three_di_logits"][..., :20], ss, structural_sites, "3di")
         counts["3di_labels"] = weights["3di"]
+    if use_cs219:
+        losses["cs219"] = label_ce(output["cs219_logits"], cs, valid, "cs219")
+        counts["cs219_labels"] = weights["cs219"]
     if arm == "joint":
         h = output["hidden"]
         if loss_version == 1:

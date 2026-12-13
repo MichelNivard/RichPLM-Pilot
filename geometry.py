@@ -66,6 +66,16 @@ def track(pdb):
     )
 
 
+def centered_coordinates(coords, scores):
+    """Keep confident endpoints in the crop's local frame before float16 packing."""
+    keep = (scores >= 70) & np.isfinite(coords).all(axis=1)
+    if keep.sum() < 2:
+        return np.full(coords.shape, np.nan, dtype="<f2")
+    xyz = coords - coords[keep].mean(0)
+    xyz[~keep] = np.nan
+    return xyz.astype("<f2")
+
+
 def attach(pdb, split, key, match, work):
     item = track(pdb)
     if item is None:
@@ -74,15 +84,13 @@ def attach(pdb, split, key, match, work):
     if actual != key:
         raise ValueError("compressed and decoded amino-acid tracks disagree")
     row, start, n = match
-    xyz = coords[start : start + n].copy()
-    keep = (scores[start : start + n] >= 70) & np.isfinite(xyz).all(axis=1)
-    if keep.sum() < 2:
+    crop = slice(start, start + n)
+    xyz = centered_coordinates(coords[crop], scores[crop])
+    if not np.isfinite(xyz).any():
         return "low_confidence"
-    xyz -= xyz[keep].mean(0)
-    xyz[~keep] = np.nan
     added = work.execute(
         "INSERT OR IGNORE INTO coord VALUES(?,?,?)",
-        (split, row, xyz.astype("<f2").tobytes()),
+        (split, row, xyz.tobytes()),
     ).rowcount
     return "matched" if added else "duplicate"
 

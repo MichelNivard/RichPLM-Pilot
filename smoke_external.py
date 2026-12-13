@@ -13,7 +13,7 @@ import numpy as np
 from benchmarks import AA, LOC
 from fetch import sha256
 from protocol import LOSS_VERSION
-from smoke import fixture
+from smoke import uniref_fixture
 from variant_eval import context_start
 
 HERE = Path(__file__).resolve().parent
@@ -111,11 +111,9 @@ def fixture_catalog(root, exact, near):
 def main():
     with tempfile.TemporaryDirectory() as t:
         root = Path(t)
-        fixture(root)
-        pool = root / "pool"
+        pool = uniref_fixture(root)
         screen = root / "screen"
         catalog = root / "catalog"
-        run("pack", root / "parquet", pool, "--cap", 1000, "--partial-source", "--screen-fasta")
         seqs = (pool / "train.fasta").read_text().splitlines()[1::2]
         near = seqs[1][:-1] + ("C" if seqs[1][-1] == "A" else "A")
         fixture_catalog(catalog, seqs[0], near)
@@ -125,18 +123,7 @@ def main():
         cal = root / "cal"
         run("cohort", pool, screen, cal, "--calibration-size", 23)
         source = json.loads((cal / "manifest.json").read_text())["selection"]["source"]
-        geo = root / "geo"
-        run(
-            "geometry",
-            cal,
-            geo,
-            "--train-db",
-            root / "train",
-            "--valid-db",
-            root / "valid",
-            "--test-db",
-            root / "test",
-        )
+        geo = cal / "geometry"
         cal_logs = root / "logs"
         # Synthetic rates exercise planning only. No H100 performance is inferred from this test.
         for arm, rate in (("mlm", 1.5), ("joint", 1.0)):
@@ -229,18 +216,11 @@ def main():
                 assert max(choice["projected_calendar_hours_by_arm"].values()) <= 0.005 * 24
         from batches import Corpus
 
-        prod_geo = root / "prod-geo"
-        run(
-            "geometry",
-            prod,
-            prod_geo,
-            "--train-db",
-            root / "train",
-            "--valid-db",
-            root / "valid",
-            "--test-db",
-            root / "test",
-        )
+        prod_geo = prod / "geometry"
+        valid = Corpus(prod, "valid", prod_geo)
+        aa, mask, ss, xyz, cs = valid.get(np.array([0]), True, True, "cpu", want_cs219=True)
+        assert ss[0, 0] == cs[0, 0] == -100 and cs[0, 1] == 0
+        assert xyz[0, 0].isnan().all() and xyz[0, 1].isfinite().all()
         for _arm in ("mlm", "joint"):
             production = Corpus(prod, "train", prod_geo)
             visited = np.concatenate(list(production.batches(7, 0, 512)))
@@ -315,7 +295,7 @@ def main():
         with (bundle / "external_results.csv").open() as f:
             assert {r["task"] for r in csv.DictReader(f)} == {"ec", "dms", "loc", "tape"}
         report = (bundle / "report.md").read_text()
-        assert "| Sequence only | 1.00 |" in report and "| Sequence + structure | 1.50 |" in report
+        assert "| Sequence only | 1.00 |" in report and "| Sequence + structure + CS219 | 1.50 |" in report
         d = json.loads((root / "dms.report").read_text())
         assert set(d) == {"full", "one_window", "multi_window", "full_activity"}
         assert all(math.isfinite(r["difference"]) for r in d.values())

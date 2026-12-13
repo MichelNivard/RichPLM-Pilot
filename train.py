@@ -60,6 +60,8 @@ def main():
         "--calibration", action="store_true", help="write a completed throughput record"
     )
     args = parser.parse_args()
+    if args.geometry is None and (args.pack / "geometry/manifest.json").is_file():
+        args.geometry = args.pack / "geometry"
     if args.arm == "joint" and not args.geometry:
         parser.error("joint requires a completed geometry pack")
     if min(args.tokens, args.padded_tokens, args.pairs, args.save_every, args.log_every) < 1:
@@ -79,12 +81,14 @@ def main():
     torch.manual_seed(args.seed)
     torch.set_float32_matmul_precision("high")
     preset = Preset(32, 2, 4, 128, 8) if args.tiny else Preset()
-    model = ProteinTransformer(preset).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=0.01, fused=use_cuda)
     data = Corpus(args.pack, "train", args.geometry)
+    model = ProteinTransformer(preset, cs219=data.loss_version >= 4).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=0.01, fused=use_cuda)
     manifest = json.loads((args.pack / "manifest.json").read_text())
     selection = manifest.get("selection", {})
     if selection.get("kind") == "production" and not args.calibration:
+        if data.loss_version >= 4 and args.arm not in ("mlm", "joint"):
+            parser.error("UniRef30 production uses only the matched mlm and joint arms")
         expected = selection["settings"]
         if (
             args.tokens != manifest["splits"]["train"]["tokens"]
@@ -92,7 +96,10 @@ def main():
             or args.distance_mode == "sampled"
             or world != expected.get("gpus", 1)
             or args.tiny
-            or (expected["loss_version"] != LOSS_VERSION and not (args.run / "latest.pt").exists())
+            or (
+                expected["loss_version"] != data.loss_version
+                and not (args.run / "latest.pt").exists()
+            )
         ):
             parser.error(
                 "production requires its calibrated batch, full-size model, full geometry and one complete pass"
@@ -103,7 +110,7 @@ def main():
         raise ValueError("no coordinate coverage; inspect the join before training")
     signature = dict(
         arm=args.arm,
-        loss_version=LOSS_VERSION,
+        loss_version=data.loss_version,
         preset=preset.to_dict(),
         seed=args.seed,
         batch=args.padded_tokens,
@@ -116,7 +123,7 @@ def main():
     if world > 1:
         signature["world_size"] = world
         distributed = DistributedDataParallel(
-            ShardedObjective(model, args, rank, world),
+            ShardedObjective(model, args, rank, world, data.loss_version),
             device_ids=[device.index] if use_cuda else None,
             find_unused_parameters=True,
         )
@@ -129,8 +136,9 @@ def main():
         ck = torch.load(latest, map_location="cpu", weights_only=False)
         # A resumed run must keep the objective used for its preceding updates.
         signature["loss_version"] = ck["signature"].setdefault("loss_version", 1)
-        if signature["loss_version"] not in (1, 2, LOSS_VERSION):
-            raise ValueError("unrecognized checkpoint loss version")
+        versions = (LOSS_VERSION,) if data.loss_version >= 4 else (1, 2, 3)
+        if signature["loss_version"] not in versions:
+            raise ValueError("checkpoint objectives incompatible with this pack")
         if (
             selection.get("kind") == "production"
             and signature["loss_version"] != selection["settings"]["loss_version"]
@@ -204,7 +212,13 @@ def main():
         for index, rows in enumerate(data.batches(args.seed, epoch, args.padded_tokens)):
             if index < cursor:
                 continue
-            batch = data.get(rows, args.arm != "mlm", args.arm == "joint", device)
+            batch = data.get(
+                rows,
+                args.arm != "mlm",
+                args.arm == "joint",
+                device,
+                want_cs219=args.arm == "joint" and data.loss_version >= 4,
+            )
             n = int(data.length[rows].sum())
             # Same warmup and cosine decay at the same biological token count in both arms.
             progress = min(1.0, (tokens + n) / args.tokens)

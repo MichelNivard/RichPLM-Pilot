@@ -1,6 +1,7 @@
 """Freeze a seed-ordered sample for calibration or a single pass within the measured GPU budget."""
 
 import argparse
+from contextlib import ExitStack
 import json
 import math
 import shutil
@@ -11,10 +12,10 @@ from pathlib import Path
 import numpy as np
 from budget import steady_rate
 from fetch import sha256
-from protocol import LOSS_VERSION, residue_histogram
+from protocol import CS219_STATES, pack_loss_version, residue_histogram
 
 
-def measured_budget(calibration, source, hours, efficiency, active_hours=math.inf):
+def measured_budget(calibration, source, hours, efficiency, active_hours, loss_version):
     rates = {}
     signatures = []
     for arm in ("mlm", "joint"):
@@ -26,8 +27,8 @@ def measured_budget(calibration, source, hours, efficiency, active_hours=math.in
             raise ValueError(
                 "calibration used a different candidate pool, holdout screen or sampling seed"
             )
-        if record["loss_version"] != LOSS_VERSION:
-            raise ValueError("repeat throughput calibration with the current dense 3Di objective")
+        if record["loss_version"] != loss_version:
+            raise ValueError("repeat calibration with the objectives for this source pack")
         if arm == "joint" and record["distance_mode"] != "full":
             raise ValueError("expected full-distance calibration")
         rates[arm] = steady_rate(folder / "steps.jsonl")
@@ -47,22 +48,58 @@ def measured_budget(calibration, source, hours, efficiency, active_hours=math.in
     )
 
 
+def index_coordinates(pack):
+    """Expose the aligned UniRef coordinates in the same format as a legacy geometry join."""
+    dest = pack / "geometry"
+    dest.mkdir()
+    coverage, digests = {}, {}
+    for split in ("train", "valid", "test"):
+        root = pack / split
+        xyzfile = dest / (split + ".xyz")
+        (root / "xyz.bin").rename(xyzfile)
+        xyz = np.memmap(xyzfile, mode="r", dtype="<f2").reshape(-1, 3)
+        offsets = np.memmap(root / "offsets.bin", mode="r", dtype="<i8")
+        if len(xyz) != offsets[-1]:
+            raise ValueError(f"incomplete {split} coordinate track")
+        pointer = offsets[:-1].copy()
+        for start in range(0, len(pointer), 8192):
+            block = offsets[start : start + 8193]
+            finite = np.isfinite(xyz[block[0] : block[-1], 0])
+            covered = np.logical_or.reduceat(finite, block[:-1] - block[0])
+            pointer[start : start + len(covered)] = np.where(covered, block[:-1], -1)
+        ptrfile = dest / (split + ".ptr")
+        pointer.tofile(ptrfile)
+        matched = int((pointer >= 0).sum())
+        coverage[split] = dict(
+            with_coordinates=matched, packed_proteins=len(pointer), fraction=matched / len(pointer)
+        )
+        digests[split] = [sha256(ptrfile), sha256(xyzfile)]
+    report = dict(pack_sha256=sha256(pack / "manifest.json"), coverage=coverage, sha256=digests)
+    (dest / "manifest.json").write_text(json.dumps(report, indent=2, sort_keys=True))
+
+
 def materialize(pool, out, indices, info):
     parent = json.loads((pool / "manifest.json").read_text())
     off = np.memmap(pool / "train/offsets.bin", mode="r", dtype="<i8")
-    a = np.memmap(pool / "train/aa.bin", mode="r", dtype=np.uint8)
-    s = np.memmap(pool / "train/ss.bin", mode="r", dtype=np.uint8)
+    tracks = {
+        key: np.memmap(pool / "train" / (key + ".bin"), mode="r", dtype=np.uint8)
+        for key in ("aa", "ss")
+    }
+    if "cs219_states" in parent:
+        tracks["cs219"] = np.memmap(pool / "train/cs219.bin", mode="r", dtype=np.uint8)
+        tracks["xyz"] = np.memmap(pool / "train/xyz.bin", mode="r", dtype="<f2").reshape(-1, 3)
+        aa_cs_counts = np.zeros((20, CS219_STATES), dtype=np.int64)
+    if any(len(values) != off[-1] for values in tracks.values()):
+        raise ValueError("incomplete candidate tracks")
     selected = np.sort(indices)
     mapping = np.full(len(off) - 1, -1, np.int32)
     mapping[selected] = np.arange(len(selected), dtype=np.int32)
     aa_ss_counts = np.zeros((20, 20), dtype=np.int64)
     train = out / "train"
     train.mkdir()
-    with (
-        (train / "aa.bin").open("wb") as aa,
-        (train / "ss.bin").open("wb") as ss,
-        (train / "offsets.bin").open("wb") as ofs,
-    ):
+    with ExitStack() as stack:
+        files = {key: stack.enter_context((train / (key + ".bin")).open("wb")) for key in tracks}
+        ofs = stack.enter_context((train / "offsets.bin").open("wb"))
         ofs.write((0).to_bytes(8, "little"))
         total = 0
         for start in range(0, len(selected), 2048):
@@ -70,10 +107,12 @@ def materialize(pool, out, indices, info):
             lengths = off[rows + 1] - off[rows]
             pos = np.arange(lengths.max())
             points = (off[rows, None] + pos)[pos < lengths[:, None]]
-            amino, states = a[points], s[points]
-            aa.write(amino.tobytes())
-            ss.write(states.tobytes())
-            aa_ss_counts += residue_histogram(amino, states)
+            block = {key: values[points] for key, values in tracks.items()}
+            for key, values in block.items():
+                values.tofile(files[key])
+            aa_ss_counts += residue_histogram(block["aa"], block["ss"])
+            if "cs219" in block:
+                aa_cs_counts += residue_histogram(block["aa"], block["cs219"], CS219_STATES)
             (total + np.cumsum(lengths)).astype("<i8").tofile(ofs)
             total += int(lengths.sum())
     for split in ("valid", "test"):
@@ -107,7 +146,12 @@ def materialize(pool, out, indices, info):
         train_aa_3di_counts=aa_ss_counts.tolist(),
         rows_sha256=sha256(out / "source_rows.bin"),
     )
+    if "cs219_states" in parent:
+        report.update(dataset=parent["dataset"], cs219_states=parent["cs219_states"])
+        report["train_aa_cs219_counts"] = aa_cs_counts.tolist()
     (out / "manifest.json").write_text(json.dumps(report, indent=2, sort_keys=True))
+    if "cs219_states" in parent:
+        index_coordinates(out)
     return splits["train"]
 
 
@@ -167,11 +211,11 @@ def main():
     allowed[np.load(a.screen / "blocked.npy")] = False
     order = np.flatnonzero(allowed).astype(np.int32)
     np.random.default_rng(a.seed).shuffle(order)
-    cap = 15_000_000 - sum(
-        json.loads((a.pool / "manifest.json").read_text())["splits"][s]["rows"]
-        for s in ("valid", "test")
-    )
-    order = order[:cap]
+    parent = json.loads((a.pool / "manifest.json").read_text())
+    loss_version = pack_loss_version(parent)
+    if loss_version < 4:
+        cap = 15_000_000 - sum(parent["splits"][s]["rows"] for s in ("valid", "test"))
+        order = order[:cap]
     info = dict(
         source=source,
         eligible_before_cap=int(allowed.sum()),
@@ -195,7 +239,7 @@ def main():
         alternatives = []
         for path in paths:
             budget, measured = measured_budget(
-                path, source, a.hours_per_arm, a.efficiency, available
+                path, source, a.hours_per_arm, a.efficiency, available, loss_version
             )
             n = int(np.searchsorted(cumulative, budget, side="right"))
             total = int(cumulative[n - 1]) if n else 0

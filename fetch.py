@@ -16,6 +16,23 @@ def sha256(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def download_verified(url, dest, size, expected):
+    if dest.exists():
+        if dest.stat().st_size != size or sha256(dest) != expected:
+            raise ValueError(f"checksum mismatch for existing {dest}")
+        return
+    partial = dest.with_suffix(".part")
+    if not partial.exists() or partial.stat().st_size < size:
+        subprocess.run(
+            ["curl", "-fLsS", "--retry", "4", "-C", "-", "-o", str(partial), url],
+            check=True,
+        )
+    if partial.stat().st_size != size or sha256(partial) != expected:
+        partial.unlink()
+        raise ValueError(f"download checksum mismatch for {dest}. Rerun to retry.")
+    partial.replace(dest)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
@@ -39,29 +56,12 @@ def main():
         raise ValueError("unexpected upstream file inventory")
     for item in selected:
         dest = args.out / Path(item["path"]).name
-        expected = item["lfs"]["oid"]
-        if dest.exists():
-            if sha256(dest) != expected:
-                raise ValueError(f"checksum mismatch for existing {dest}")
-            continue
-        partial = dest.with_suffix(".part")
-        subprocess.run(
-            [
-                "curl",
-                "-fLsS",
-                "--retry",
-                "4",
-                "-C",
-                "-",
-                "-o",
-                str(partial),
-                f"https://huggingface.co/datasets/{REPO}/resolve/{REV}/{item['path']}",
-            ],
-            check=True,
+        download_verified(
+            f"https://huggingface.co/datasets/{REPO}/resolve/{REV}/{item['path']}",
+            dest,
+            item["size"],
+            item["lfs"]["oid"],
         )
-        if partial.stat().st_size != item["size"] or sha256(partial) != expected:
-            raise ValueError(f"download checksum mismatch for {partial}")
-        partial.replace(dest)
     print(f"Verified {len(selected)} Parquet shards at {REV}")
 
 
