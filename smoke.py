@@ -45,6 +45,8 @@ def uniref_fixture(root):
     pq.write_table(
         pa.table(
             {
+                "uniref30_id": [str(1000 + i) for i in range(len(lengths))],
+                "representative_accession": [f"EXAMPLE{i}" for i in range(len(lengths))],
                 "sequence": sequences,
                 "sequence_sha256": [hashlib.sha256(seq.encode()).hexdigest() for seq in sequences],
                 "length": lengths,

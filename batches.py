@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from fetch import sha256
-from protocol import BUCKETS, CS219_STATES, pack_loss_version
+from protocol import BUCKETS, CS219_STATES, PROFILE_NAMES, PROFILE_VERSION, pack_loss_version
 
 
 class Corpus:
@@ -17,7 +17,11 @@ class Corpus:
         self.length = np.diff(self.off).astype(np.int32)
         self.aa = np.memmap(root / "aa.bin", mode="r", dtype=np.uint8)
         self.ss = np.memmap(root / "ss.bin", mode="r", dtype=np.uint8)
-        self.loss_version = pack_loss_version(json.loads((path / "manifest.json").read_text()))
+        manifest = json.loads((path / "manifest.json").read_text())
+        self.loss_version = pack_loss_version(manifest)
+        self.profile_root = root
+        self.profile_info = manifest.get("profiles", {}).get("coverage", {}).get(split)
+        self.profiles = {}
         if self.loss_version >= 4:
             self.cs = np.memmap(root / "cs219.bin", mode="r", dtype=np.uint8)
             if len(self.cs) != len(self.aa):
@@ -68,7 +72,46 @@ class Corpus:
         for k in order:
             yield rows_at(k)
 
-    def get(self, rows, want_ss, want_xyz, device, *, want_cs219=False):
+    def profile_targets(self, rows, width, device):
+        """Read only the two side tracks needed by a profile-supervised forward."""
+        if self.loss_version != PROFILE_VERSION or self.profile_info is None:
+            raise ValueError("pack does not contain profiles")
+        pos = np.arange(width)
+        valid = pos < self.length[rows, None]
+        result = []
+        for name in PROFILE_NAMES:
+            if name not in self.profiles:
+                stem = self.profile_root / (name + "_profile")
+                n = self.profile_info[name]["stored"]
+                ptr = np.memmap(stem.with_suffix(".ptr"), mode="r", dtype="<i8")
+                if (
+                    len(ptr) != len(self.length)
+                    or stem.with_suffix(".u8").stat().st_size != n * 20
+                    or stem.with_suffix(".i32").stat().st_size != n * 4
+                ):
+                    raise ValueError(f"incomplete {name} profile track")
+                prob = (
+                    np.memmap(stem.with_suffix(".u8"), mode="r", dtype="u1").reshape(-1, 20)
+                    if n
+                    else np.zeros((1, 20), "u1")
+                )
+                depth = (
+                    np.memmap(stem.with_suffix(".i32"), mode="r", dtype="<i4")
+                    if n
+                    else np.zeros(1, "<i4")
+                )
+                self.profiles[name] = ptr, prob, depth
+            ptr, prob, depth = self.profiles[name]
+            base = ptr[rows, None]
+            use = valid & (base >= 0)
+            idx = np.where(use, base + pos, 0)
+            p, d = prob[idx], depth[idx]
+            p[~use] = 0
+            d[~use] = 0
+            result.extend((torch.from_numpy(p).to(device), torch.from_numpy(d).to(device)))
+        return tuple(result)
+
+    def get(self, rows, want_ss, want_xyz, device, *, want_cs219=False, want_profiles=False):
         length = self.length[rows]
         pos = np.arange((length.max() + 7) // 8 * 8, dtype=np.int64)
         valid = pos < length[:, None]
@@ -91,4 +134,6 @@ class Corpus:
             idx = np.where(valid & (ptr >= 0), ptr + pos, 0)
             xyz = tensor(np.where((valid & (ptr >= 0))[:, :, None], self.xyz[idx], np.nan))
         batch = aa, tensor(valid), ss, xyz
+        if want_profiles:
+            return (*batch, cs, self.profile_targets(rows, len(pos), device))
         return (*batch, cs) if want_cs219 else batch

@@ -1,6 +1,6 @@
 # A matched test of structural and evolutionary supervision
 
-**Question.** At the same AA training exposure, does teaching a sequence encoder structural states, long-range geometry and compressed evolutionary profiles improve what it learns from a single sequence? The baseline is a conventional masked protein language model trained from scratch. Both encoders start with the same weights and train on the same ordered sequences, crops, AA masks and token-indexed learning-rate schedule. Both carry the same heads. Each active loss updates the shared encoder from the first optimizer step.
+**Question.** At the same AA training exposure, does teaching a sequence encoder structural states, long-range geometry, CS219 and full sequence and structural profiles improve what it learns from a single sequence? The baseline is a conventional masked protein language model trained from scratch. Both encoders start with the same weights and train on the same ordered sequences, crops, AA masks and token-indexed learning-rate schedule. Both carry the same heads. Each active loss updates the shared encoder from the first optimizer step.
 
 ## Primary comparison
 
@@ -10,15 +10,33 @@
 | Masked-AA loss | 15% selected, 80/10/10 mask/random/keep | Identical |
 | 3Di target | — | Cross-entropy over 20 states at every labeled residue in the crop |
 | CS219 target | — | Cross-entropy over 219 evolutionary profile states at every labeled residue in the crop |
+| AA profile | — | Forward KL on 20 AA probabilities at every supported site, including visible residues |
+| 3Di profile | — | Forward KL on 20 structural probabilities using its own per-site support |
 | Pair geometry | — | Global log, long-range log and long-range linear Cα distance losses from one symmetric head with 128-dimensional projections |
 | Encoder | 16 pre-norm layers, width 768, 12 heads, FFN 3,072, 512-position maximum | Identical |
-| Default weighting | AA × 1 | ⅙ each for masked AA, 3Di, CS219 and the three distance terms |
+| Default weighting | AA × 1 | ⅛ each for MLM, 3Di, CS219, both profiles and the three distance terms |
 
-If training finishes within the thresholds below, two additional runs use the same data and settings. The `distance` arm averages MLM and the three distance losses (¼ each). The `tokens` arm averages MLM, 3Di and CS219 (⅓ each). With four runs the design crosses the presence of the geometry and token objectives. Compare each against MLM at the same exposure. Removing terms also changes the coefficient of every retained term. These comparisons address the two groups of losses as training recipes. They cannot isolate the effect of CS219 alone or the new linear distance term alone.
+If training finishes within the thresholds below, two additional runs use the same data and settings. The `distance` arm averages MLM and the three distance losses (¼ each). The `tokens` arm averages MLM, 3Di and CS219 (⅓ each). These controls preserve their original objectives. The v8 joint arm adds both profiles, so the four runs no longer form a two-by-two factorial experiment. Comparing the joint arm to MLM estimates the effect of the combined recipe. Isolating profile supervision requires an additional six-term run on the same rows with matching batch size and training exposure.
 
-Every arm instantiates the same 114,214,915 parameters. Every pre-norm Transformer layer has full bidirectional self-attention over the crop. The encoder uses learned absolute positions, GELU feed-forward layers and a single residual stream. Only the MLM classifier runs for sequence-only training. All arms use the same AA corruption, model initialization and dropout seed policy.
+Every v8 arm instantiates the same 114,245,675 parameters. The two profile heads together add 30,760 to the original 114,214,915. Every pre-norm Transformer layer has full bidirectional self-attention over the crop. The encoder uses learned absolute positions, GELU feed-forward layers and a single residual stream. Only the MLM classifier runs for sequence-only training. All arms use the same AA corruption, model initialization and dropout seed policy.
 
 CS219 discretizes evolutionary profile columns. Its 219 logits come from a linear projection of the final hidden state, parallel to the MLM and 3Di classifiers. A profile state is a lossy summary of a full MSA-derived column. Keeping separate outputs lets the encoder learn from a compressed label without requiring the MLM probability vector to reproduce that compression. Both dense classifiers average cross-entropy over their own valid labels, including visible AA positions. The 3Di undefined value 20 and CS219 ANY value 219 carry no loss. The two masks are independent.
+
+### Full profile supervision
+
+For each aligned position the companion dataset encodes two 20-state distributions. The alignments are the released UniRef30 cluster alignments. A well-supported invariant column and a highly variable column both contribute. The representative can contribute to its own profile. The weights describe the frequency of observations among available homologues, with no interpretation as a conformational ensemble. For either alphabet, divide the 20 bytes by 255 to obtain the empirical distribution $P_i$. A separate linear map of the final hidden state and softmax gives $Q_i$. The objective for that alphabet is
+
+$$
+w_i = \frac{(n_i-1)_+}{(n_i-1)_+ + 4},
+\qquad
+L = \frac{\sum_i w_i D_{\mathrm{KL}}(P_i\,\|\,Q_i)}{\sum_i w_i}.
+$$
+
+Use `aa_support` and `three_di_support` independently. These count contributing rows, including the representative when usable. Subtracting one in the reliability formula gives singleton columns zero weight. It leaves the stored probabilities intact. The constant 4 sets half weight at depth 5. This is a prespecified heuristic. Related rows are dependent and the count is not an effective sample size. The input frequencies already use position-based Henikoff sequence weights. Additional weighting here controls the relative contribution of each column to its head's loss. Normalize over the complete logical batch across devices. If a denominator is zero the corresponding term contributes zero and its coefficient stays fixed.
+
+A single AA corruption serves the whole model. Both profile heads train on every supported position in that pass. Copying the representative predicts zero probability mass on alternatives. The held-out diagnostic compares this baseline with the AA profile head's absolute error for $1-P_i(a_i)$, restricted to visible sites outside the MLM selection. Always report the full-distribution KL as well. A correct total mass can still be assigned to the wrong alternatives. Held-out profile scores describe the trained heads. The matched primary learning curves use only masked-AA negative log likelihood.
+
+### Structural supervision
 
 3Di describes the tertiary environment of one residue. Two residues with similar local states can still be far apart. The pair objective asks where sequence-distant residues sit relative to one another. We never feed a ground-truth 3Di token into the encoder, even at unmasked residues. This avoids revealing a masked amino acid through an aligned structural input. A single forward pass on corrupted AA inputs serves all objectives. The native AA remains available at most positions. For both alphabets we compare a fresh frozen-encoder probe to training-fitted global and per-AA majority states.
 
@@ -42,7 +60,7 @@ For local checks outside production, `--distance-mode sampled` draws 256 unorder
 
 ## Choosing the linear loss scale
 
-We retained the fixed 1/256 scaling from the v5 audit below. The current audit script uses the v7 target-only global cap.
+We retained the fixed 1/256 scaling from the v5 audit below. The audit script uses the target-only global cap and includes both profile gradients when run on a v8 pack.
 
 In v5 we measured the Euclidean norm of the gradient of each loss with respect to the final encoder outputs. For each batch, divide the raw long-range Å² norm by the median norm of MLM, 3Di, CS219, global log and long-range log. The median of these eight ratios was 252.1. A fixed 16 Å scale gives a divisor of 256 and a median ratio of 0.985. Relative to the norm of the **sum** of the other five gradients, the scaled gradient ranged from 0.20 to 0.37. These ratios describe the initialization of the joint model on one shard. They do not guarantee balanced gradients during training or measure the effect of each loss on a subsequent optimizer update. A separate 512-token batch from the small smoke-test pack gave a scaled ratio of 4.74 relative to the median individual loss and 0.61 relative to the other five gradients combined. Individual batches can vary substantially.
 
@@ -65,6 +83,7 @@ Training uses a fixed scalar in `protocol.py`. There is no gradient audit in the
 | Source | Available supervision | Role in this experiment |
 |---|---|---|
 | [UniRef30–AFDB](https://huggingface.co/datasets/MichelNivard/uniref30-afdb-3di-cs219-ca) | Full sequence, 3Di, CS219, Cα triples and pLDDT in one aligned record | Primary source. Freeze a commit and use its verified shards only. |
+| [UniRef30 evolutionary profiles](https://huggingface.co/datasets/MichelNivard/uniref30-evolutionary-profiles) | AA and 3Di probabilities, separate per-site support and cluster totals | Additional supervision for the joint model. Pin before calibration. |
 | ProstT5 paired release | 17,070,828 train rows, 474 validation and 474 test. AA and observed Foldseek 3Di token IDs aligned by position. Upstream sequence and structure clustering, with whole clusters assigned to splits. | Historical four-loss baseline. The two Parquet tracks lack accessions and coordinates. |
 | Matching ProstT5 Foldcomp deposit | 63.8 GB compressed archive covering train, validation and test structures | Geometry for the legacy ProstT5 path. A bounded local scan and full-sequence hash join replace millions of API calls. |
 | SaProt AF2_UniRef50 | Roughly 40M training proteins in the authors' description. Structure-aware vocabulary derived from AlphaFold structures | Alternative if UniProt identifiers or different coverage matter. Separate the alternating AA/structure fields, handle masked states and supply coordinates for pairs. CS219 requires a separate join. |
@@ -80,6 +99,8 @@ Training uses a fixed scalar in `protocol.py`. There is no gradient audit in the
 2. Assign splits from the first 64 bits of the full ASCII sequence SHA-256, read big-endian modulo 10,000. Buckets 0 and 1 designate validation and test respectively. All other buckets are training candidates. This assignment survives new uploads and exact duplicates. The internal splits measure generalization to held-out sequences. They carry no guarantee of structural or family separation. The external evaluation applies its own sequence screen to the training pool.
 3. Choose one deterministic crop of up to 512 residues per chain. Apply the same start and length to all tracks. The source supplies Foldcomp-reconstructed coordinates and confidence, with the precision described in its dataset card. Apply the pLDDT threshold before centering and storing Cα coordinates. Missing endpoints become NaN. Store AA, 3Di and CS219 in three bytes per residue and the coordinates in six. Reconstruct pair targets in the minibatch.
 4. `screen.py` uses full chains against the external holdouts. `cohort.py` copies the aligned tracks for the selected cohort, indexes geometry and fits the two majority lookups from the selected training rows alone. Use the same pack and its nested geometry directory for both arms. The calibration and production manifests bind the snapshot, screening results and sampling seed. Changing the source or supervision requires a fresh calibration.
+
+5. `profiles.py` pins the companion manifest and verifies each needed shard. Skip a shard only if the manifest certifies zero sites of depth ≥2 for both tracks. The CPU packer indexes the selected base IDs and streams the separate profile collection. Check exact ID, representative accession, full length and ASCII sequence SHA-256 before cropping. The protein totals bound per-position support. A column must sum to 255 with positive support and zero otherwise. Track pointers preserve the selected row order even for missing profiles. A snapshot in progress may have nonrandom coverage. The manifest records each split's coverage among the selected crops. The external screen covers representatives. The profiles do not enumerate individual members, so overlap through an alignment member cannot be excluded.
 
 ## Spending 1,000 H100-hours
 
@@ -124,13 +145,17 @@ Reviewed the complete tracked tree on its only remote branch, commit `be678fea48
 | Historical scaling, CLI and example configurations | The repo reports 19.1 wall-hours/M for representative search and 23.9 hours/M for MSA/target packing, versus 4.7 hours/M for the older geometry path. That's ~215 historical wall-hours for 5M or ~645 for 15M on the evolutionary route before geometry. These are configuration-specific elapsed times, not H100-hour charges. The quickstart's referenced `configs/data/*.yaml` files are absent at this commit and match its `data/` ignore rule. |
 | Codecs, shards, manifests, dataset and splits | The mixed-data loader allocates dense MI and distance buffers, even for an MLM comparison. The FFT/block/diagonal/eigen codec represents evolutionary MI. Centered Cα tracks give a cheaper way to supervise geometric distances. |
 | Foldseek, structure teacher and coordinate parsing | The existing worker uses structure record indexes and the private teacher vocabulary, then takes a minimum common length. The pilot fixes the published token mapping and joins complete AA identity before cropping. |
-| Model, losses, trainer and resume | Keep the 100M preset's encoder dimensions, learned positions and symmetric low-rank distance head. Upstream has 115,669,163 parameters including compatibility heads. The standalone model has 114,046,504. Upstream loss construction runs an unmasked forward and a separate masked MLM forward. The pilot uses one pass and omits unused heads. Checkpoints use the standalone loader. |
+| Model, losses, trainer and resume | Keep the 100M preset's encoder dimensions, learned positions and symmetric low-rank distance head. Upstream has 115,669,163 parameters including compatibility heads. The first standalone model had 114,046,504. Version 8 has 114,245,675 including CS219 and both profile heads. Upstream loss construction runs an unmasked forward and a separate masked MLM forward. The pilot uses one pass and omits unused heads. Checkpoints use the standalone loader. |
 | Held-out validation, ProteinGym, MiniFold and CASP15 | The original contains useful downstream benchmarks. A fresh probe for each encoder avoids scoring an untrained structural head on the control. Keep the two-arm comparison primary and reserve external benchmarks for transfer. |
 | Tests, smoke builder, ROCm/Slurm, setup and packaging | All 13 original tests passed on CPU at the reviewed revision. The new kit has no import or install dependency on that checkout. Each GPU training segment fits Anvil AI's published 48-hour job limit. Checkpoint chains cover the complete pass. |
 
 [Original repository at the reviewed commit](https://github.com/MichelNivard/RichPLMpipeline/tree/be678fea486fa28c26cde72cd852457c2c1bb6fb) · [Original scaling measurements](https://github.com/MichelNivard/RichPLMpipeline/blob/be678fea486fa28c26cde72cd852457c2c1bb6fb/docs/SCALING.md) · [Anvil job limits](https://docs.rcac.purdue.edu/userguides/anvil/jobs/)
 
 ## Verification on UniRef30–AFDB
+
+- The v8 check used the [first verified profile shard](https://huggingface.co/datasets/MichelNivard/uniref30-evolutionary-profiles/blob/1661984e86ee8edb967bcc29f4f2a1d543cd7219/data/part-000000.parquet) and the pinned base shard `part-000001.parquet`. The first profile shard matched 1,181 training representatives, including 90 cropped chains. Checked all 297,611 eligible AA columns and 290,267 eligible 3Di columns against the original Parquet probabilities and support. The sample selected an ID range and is unsuitable for estimating overall coverage.
+- Added the first 25 training rows above that ID range to check missing profiles. Small CPU models completed 183 identical updates across 1,206 proteins and 306,615 residues per arm. Validation masks, initial MLM scores and 23 exposure points matched. A separate full-size CPU gradient audit on five batches of up to 1,024 padded tokens (4,280 residues) gave median encoder-output gradient norms of 0.01784 for the AA profile, 0.01857 for the 3Di profile, 0.01956 for observed 3Di and 0.01970 for CS219. These checks support testing the equal weights. They cannot establish an accuracy gain or H100 throughput.
+- `python smoke_profiles.py` checks a shuffled companion with absent rows and one long chain, fractional weights, gradients on visible sites, empty ranks, snapshot mismatch, checksum and identity failures, simulated calibration, optional-arm objectives, validation diagnostics and exact resume.
 
 - `python smoke_sweep.py` checks the 512-residue warmup with a small CPU model. A simulated Slurm submission and synthetic GPU measurements exercise the 18-hour ceiling, out-of-memory stops, unsafe batches, incomplete trials, the 95% rule and transfer of the selected batch to training. H100 memory and throughput must be measured on the cluster.
 - Version 6 CPU checks compared both geometry arms with their v5 counterparts on the same 64 real proteins, holding weights and masks fixed. The cap changed the global loss in 12 of 17 batches per arm. Every other component matched exactly. Both v5 runs resumed under the new code and reproduced the original final weights. These are implementation checks.

@@ -9,14 +9,14 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from protocol import LINEAR_MSE_SCALE, LOSS_VERSION
+from protocol import LINEAR_MSE_SCALE, LOSS_VERSION, PROFILE_VERSION
 from batches import Corpus
 from model import Preset, ProteinTransformer
-from objectives import LONG_RANGE, corrupt, full_predictions, pair_errors, protein_mean
+from objectives import LONG_RANGE, corrupt, full_predictions, pair_errors, protein_mean, profile_kl
 
 
 def measure(model, batch, seed):
-    aa, valid, ss, xyz, cs = batch
+    aa, valid, ss, xyz, cs = batch[:5]
     inp, masked = corrupt(aa, valid, torch.Generator().manual_seed(seed))
     with torch.no_grad():
         hidden = model.encode(inp, valid)
@@ -40,15 +40,25 @@ def measure(model, batch, seed):
         long_log=protein_mean(long_log, long)[0],
         raw_A2=protein_mean(raw, long)[0],
     )
+    coverage = {}
+    if len(batch) == 6:
+        aa_prob, aa_depth, di_prob, di_depth = batch[5]
+        for name, prob, depth, include in (
+            ("aa_profile", aa_prob, aa_depth, valid),
+            ("three_di_profile", di_prob, di_depth, valid),
+        ):
+            terms[name], mass, count = profile_kl(getattr(model, name)(h), prob, depth, include)
+            coverage[name] = dict(labels=int(count), weight=float(mass))
     gradients = {
         name: torch.autograd.grad(value, h, retain_graph=True)[0] for name, value in terms.items()
     }
     norms = {key: grad.norm().item() for key, grad in gradients.items()}
-    median = np.median([v for k, v in norms.items() if k != "raw_A2"])
+    median = np.median([v for k, v in norms.items() if k != "raw_A2" and v > 0])
     return dict(
         n=len(aa),
         residues=int(valid.sum()),
         norms=norms,
+        profile_coverage=coverage,
         raw_vs_typical=norms["raw_A2"] / median,
         raw_vs_rest=norms["raw_A2"]
         / sum(v for k, v in gradients.items() if k != "raw_A2").norm().item(),
@@ -68,14 +78,15 @@ def main():
         parser.error("use positive batch limits")
     data = Corpus(args.pack, "train", args.pack / "geometry")
     torch.manual_seed(7)
-    model = ProteinTransformer(Preset()).train().requires_grad_(False)
+    profiles = data.loss_version == PROFILE_VERSION
+    model = ProteinTransformer(Preset(), profiles=profiles).train().requires_grad_(False)
     seen = defaultdict(int)
     results = []
     for step, rows in enumerate(data.batches(7, 0, args.padded_tokens)):
         upper = next(n for n in (64, 128, 192, 256, 384, 512) if n >= data.length[rows].max())
         if seen[upper] >= args.per_bin or len(rows) < args.padded_tokens // upper:
             continue
-        batch = data.get(rows, True, True, "cpu", want_cs219=True)
+        batch = data.get(rows, True, True, "cpu", want_cs219=True, want_profiles=profiles)
         result = measure(model, batch, 7 + step)
         seen[upper] += 1
         results.append(result)

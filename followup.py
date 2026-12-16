@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from fetch import sha256
-from protocol import LOSS_VERSION, OPTIONAL, PRIMARY
+from protocol import LOSS_VERSION, OPTIONAL, PRIMARY, PROFILE_VERSION
 
 LIMIT = 200  # GPU-hours per prerequisite, inclusive
 
@@ -79,9 +79,10 @@ def verify_finals(pack, geo, runs, arms):
     selection = manifest["selection"]
     options = selection["settings"]
     split = manifest["splits"]["train"]
+    version = PROFILE_VERSION if "profiles" in manifest else LOSS_VERSION
     if (
         selection["kind"] != "production"
-        or options["loss_version"] != LOSS_VERSION
+        or options["loss_version"] != version
         or not 0 < selection["hours_per_arm"] <= 400
     ):
         raise ValueError("follow-up requires a current production cohort")
@@ -91,7 +92,7 @@ def verify_finals(pack, geo, runs, arms):
         batch=options["batch"],
         seed=7,
         tokens=split["tokens"],
-        loss_version=LOSS_VERSION,
+        loss_version=version,
         preset=Preset().to_dict(),
     )
     if options.get("compile"):

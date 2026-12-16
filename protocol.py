@@ -6,7 +6,11 @@
 # v5: uncapped geometry and a third, linear long-range loss.
 # v6: cap both sides of the global log term only.
 # v7: restore the 64 Å target-only cap in the global log term.
-LOSS_VERSION = 7
+LOSS_VERSION = 7  # UniRef30 packs without companion profiles
+PROFILE_VERSION = 8  # Same geometry, plus two independent profile losses in joint
+CURRENT_VERSIONS = (LOSS_VERSION, PROFILE_VERSION)
+PROFILE_NAMES = ("aa", "three_di")
+PROFILE_K = 4.0
 GLOBAL_CAP_A = 64.0
 # Fixed before training from the encoder-output gradient audit in EXPERIMENT.md.
 # Coordinates, predictions and raw metrics stay in Å. Only the loss is scaled.
@@ -25,7 +29,7 @@ def pack_loss_version(manifest):
         return 3
     if manifest["cs219_states"] != CS219_STATES:
         raise ValueError("unexpected CS219 alphabet")
-    return LOSS_VERSION
+    return PROFILE_VERSION if "profiles" in manifest else LOSS_VERSION
 
 
 def residue_histogram(aa, labels, states=20):

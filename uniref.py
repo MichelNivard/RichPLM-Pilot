@@ -17,13 +17,24 @@ from fetch import download_verified, sha256
 from geometry import centered_coordinates
 from pack import AA
 from protocol import CS219_STATES
+from profiles import KEY, signature
 
 
 DATASET = "MichelNivard/uniref30-afdb-3di-cs219-ca"
 REVISION = "c64a42115b909f2b8b100c0d8c72cdf97f54c886"
 AA_IDS = bytes(AA.index(chr(i)) if chr(i) in AA else 255 for i in range(256))
 SPLITS = ("valid", "test", "train")
-COLUMNS = ["sequence", "sequence_sha256", "length", "three_di", "cs219", "ca_xyz", "plddt"]
+COLUMNS = [
+    "sequence",
+    "sequence_sha256",
+    "length",
+    "three_di",
+    "cs219",
+    "ca_xyz",
+    "plddt",
+    "uniref30_id",
+    "representative_accession",
+]
 
 
 def snapshot(cache, revision, limit):
@@ -56,7 +67,7 @@ def aligned_rows(path, expected_rows):
     if parquet.metadata.num_rows != expected_rows:
         raise ValueError(f"unexpected row count in {path}")
     for batch in parquet.iter_batches(columns=COLUMNS, batch_size=1024):
-        seq, hashes, lengths, ss, cs, xyz, plddt = batch.columns
+        seq, hashes, lengths, ss, cs, xyz, plddt, uids, accessions = batch.columns
         if any(col.null_count for col in batch.columns):
             raise ValueError("null protein field")
         offsets = ss.offsets.to_numpy()
@@ -75,13 +86,27 @@ def aligned_rows(path, expected_rows):
             raise ValueError("invalid 3Di or CS219 encoding")
         if not np.isfinite(coords).all() or not ((scores >= 0) & (scores <= 100)).all():
             raise ValueError("invalid coordinate or confidence value")
-        for value, digest, lo, hi in zip(
-            seq.to_pylist(), hashes.to_pylist(), offsets[:-1], offsets[1:]
+        for uid, accession, value, digest, lo, hi in zip(
+            uids.to_pylist(),
+            accessions.to_pylist(),
+            seq.to_pylist(),
+            hashes.to_pylist(),
+            offsets[:-1],
+            offsets[1:],
         ):
             sequence = value.encode("ascii")
             if len(sequence) != hi - lo or hashlib.sha256(sequence).hexdigest() != digest:
                 raise ValueError("sequence length or digest mismatch")
-            yield sequence, digest, states[lo:hi], profiles[lo:hi], coords[lo:hi], scores[lo:hi]
+            yield (
+                sequence,
+                digest,
+                states[lo:hi],
+                profiles[lo:hi],
+                coords[lo:hi],
+                scores[lo:hi],
+                uid,
+                accession,
+            )
 
 
 def build_pool(cache, root, revision, shards):
@@ -110,12 +135,14 @@ def build_pool(cache, root, revision, shards):
             report["splits"][split] = dict(rows=0, tokens=0, cropped=0)
             tracks[split] = {
                 name: stack.enter_context((folder / f"{name}.bin").open("wb"))
-                for name in ("aa", "ss", "cs219", "xyz", "offsets")
+                for name in ("aa", "ss", "cs219", "xyz", "offsets", "profile_keys")
             }
             tracks[split]["offsets"].write(bytes(8))
         for shard in shards:
             path = cache / Path(shard["name"]).name
-            for sequence, digest, ss, cs, coords, scores in aligned_rows(path, shard["rows"]):
+            for sequence, digest, ss, cs, coords, scores, uid, accession in aligned_rows(
+                path, shard["rows"]
+            ):
                 amino = sequence.translate(AA_IDS)
                 if len(amino) < 30 or 255 in amino:
                     report["invalid"] += 1
@@ -139,6 +166,8 @@ def build_pool(cache, root, revision, shards):
                 crop = slice(start, start + length)
                 xyz = centered_coordinates(coords[crop], scores[crop])
                 out = tracks[split]
+                sig = signature(uid, accession, len(sequence), digest)
+                out["profile_keys"].write(np.array((int(uid), sig, start), dtype=KEY).tobytes())
                 out["aa"].write(amino[crop])
                 out["ss"].write(ss[crop].tobytes())
                 out["cs219"].write(cs[crop].tobytes())
@@ -151,6 +180,7 @@ def build_pool(cache, root, revision, shards):
             print(f"Packed {path.name} ({report['splits']['train']['rows']:,} train)", flush=True)
     if any(not stats["rows"] for stats in report["splits"].values()):
         raise ValueError("empty split, include more verified shards")
+    report["profile_key_sha256"] = {s: sha256(root / s / "profile_keys.bin") for s in SPLITS}
     report["train_fasta_sha256"] = sha256(root / "train.fasta")
     (root / "manifest.json").write_text(json.dumps(report, indent=2, sort_keys=True))
     return report

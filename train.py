@@ -17,7 +17,15 @@ from batches import Corpus
 from fetch import sha256
 from model import Preset, ProteinTransformer
 from objectives import step_loss
-from protocol import GEOMETRY, LINEAR_MSE_SCALE, LOSS_VERSION, OPTIONAL, PRIMARY, TOKEN_HEADS
+from protocol import (
+    GEOMETRY,
+    LINEAR_MSE_SCALE,
+    LOSS_VERSION,
+    OPTIONAL,
+    PRIMARY,
+    PROFILE_VERSION,
+    TOKEN_HEADS,
+)
 from validation import PERCENT, ValidationCurve
 
 
@@ -136,7 +144,8 @@ def main():
     data = Corpus(args.pack, "train", args.geometry)
     if args.arm in OPTIONAL and (data.loss_version < 5 or args.calibration):
         parser.error("optional arms require a UniRef30 pack with loss version 5 or later")
-    model = ProteinTransformer(preset, cs219=data.loss_version >= 4).to(device)
+    profiles = data.loss_version == PROFILE_VERSION
+    model = ProteinTransformer(preset, cs219=data.loss_version >= 4, profiles=profiles).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=0.01, fused=use_cuda)
     manifest = json.loads((args.pack / "manifest.json").read_text())
     selection = manifest.get("selection", {})
@@ -203,6 +212,8 @@ def main():
         versions = (4, 5, 6, LOSS_VERSION) if data.loss_version >= 4 else (1, 2, 3)
         if args.arm in OPTIONAL:
             versions = (5, 6, LOSS_VERSION)
+        if profiles:
+            versions = (PROFILE_VERSION,)
         if args.calibration and signature["loss_version"] != data.loss_version:
             raise ValueError("start fresh calibration after changing the objective")
         if signature["loss_version"] not in versions:
@@ -294,6 +305,7 @@ def main():
                 args.arm in GEOMETRY,
                 device,
                 want_cs219=args.arm in ("joint", "tokens") and data.loss_version >= 4,
+                want_profiles=profiles and args.arm == "joint",
             )
             n = int(data.length[rows].sum())
             if args.sweep and step < 2:

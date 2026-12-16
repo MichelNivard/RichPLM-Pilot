@@ -13,7 +13,7 @@ import time
 
 from budget import steady_rate
 from fetch import sha256
-from protocol import LOSS_VERSION, PRIMARY, pack_loss_version
+from protocol import CURRENT_VERSIONS, PRIMARY, pack_loss_version
 
 GRID = (4096, 8192, 16384, 32768, 65536, 131072)
 MEMORY_LIMIT = 0.90
@@ -36,7 +36,7 @@ def identify(pack, geo):
     manifest = read(pack / "manifest.json")
     if (
         manifest["selection"]["kind"] != "calibration"
-        or pack_loss_version(manifest) != LOSS_VERSION
+        or pack_loss_version(manifest) not in CURRENT_VERSIONS
     ):
         raise ValueError("expected the current UniRef30 calibration pack")
     digest = sha256(pack / "manifest.json")
@@ -45,7 +45,7 @@ def identify(pack, geo):
     return dict(
         pack=digest,
         geo=sha256(geo / "manifest.json"),
-        loss_version=LOSS_VERSION,
+        loss_version=pack_loss_version(manifest),
         cohort_source=manifest["selection"]["source"],
     )
 
@@ -253,7 +253,7 @@ def stage(root, pack, geo, gpus, scan_only=False):
 def confirmed(root):
     """Require every scheduled stage to finish, and verify both arms of each usable pair."""
     plan = read(root / "sweep.json")
-    if plan["loss_version"] != LOSS_VERSION:
+    if plan["loss_version"] not in CURRENT_VERSIONS:
         raise ValueError("repeat sweep with current training objective")
     scan = read(root / "scan/done.json")
     if not choose(scan):

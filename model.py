@@ -20,7 +20,7 @@ class Preset:
 
 
 class ProteinTransformer(nn.Module):
-    def __init__(self, preset, *, cs219=True):
+    def __init__(self, preset, *, cs219=True, profiles=False):
         super().__init__()
         self.preset = preset
         d = preset.width
@@ -46,6 +46,9 @@ class ProteinTransformer(nn.Module):
         nn.init.zeros_(self.distance_relpos_bias.weight)
         if cs219:
             self.cs219 = nn.Linear(d, CS219_STATES)
+        if profiles:
+            self.aa_profile = nn.Linear(d, 20)
+            self.three_di_profile = nn.Linear(d, 20)
         self._compiled_encode = None
 
     def compile_encoder(self):
@@ -68,13 +71,18 @@ class ProteinTransformer(nn.Module):
             out["three_di_logits"] = self.three_di(h)
         if "cs219" in objectives:
             out["cs219_logits"] = self.cs219(h)
+        if "profiles" in objectives:
+            out["aa_profile"] = self.aa_profile(h)
+            out["three_di_profile"] = self.three_di_profile(h)
         return out
 
 
 def load_checkpoint_model(path, device):
     ck = torch.load(path, map_location="cpu", weights_only=False)
     model = ProteinTransformer(
-        Preset(**ck["architecture"]), cs219="cs219.weight" in ck["model_state_dict"]
+        Preset(**ck["architecture"]),
+        cs219="cs219.weight" in ck["model_state_dict"],
+        profiles="aa_profile.weight" in ck["model_state_dict"],
     )
     model.load_state_dict(ck["model_state_dict"])
     return model.to(device).eval(), ck

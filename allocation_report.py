@@ -14,7 +14,7 @@ import matplotlib.pyplot as plt
 from compare import read
 from external import named_metrics, paired_results
 from followup import accounted_hours, owners_for
-from protocol import PRIMARY, OPTIONAL
+from protocol import PRIMARY, OPTIONAL, PROFILE_VERSION
 from fetch import sha256
 
 TASKS = ("dms", "ec", "loc", "tape")
@@ -240,6 +240,8 @@ def main():
     joint_label = "Sequence + structure"
     if signature.get("loss_version", 1) >= 4:
         joint_label += " + CS219"
+    if signature.get("loss_version") == PROFILE_VERSION:
+        joint_label += " + profiles"
     joint_label = {"distance": "Sequence + distances", "tokens": "Sequence + 3Di + CS219"}.get(
         args.arm, joint_label
     )
@@ -258,6 +260,11 @@ def main():
         "Both encoders received identical corrupted validation sequences. The denominator is all selected residues pooled across proteins. Pointwise intervals resample paired proteins and are conditional on this training seed.",
         "",
     ]
+    if args.arm == "joint" and signature.get("loss_version") == PROFILE_VERSION:
+        text += [
+            "The joint model also predicted the full AA and 3Di distributions across aligned cluster members at supported sites, including visible amino acids. The comparison measures the combined training recipe. It cannot isolate the contribution of either profile.",
+            "",
+        ]
     if args.sacct_file:
         if args.curves_only:
             parser.error("attach final training accounting to the complete report")

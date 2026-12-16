@@ -15,6 +15,7 @@ from budget import steady_rate
 from fetch import sha256
 from protocol import BUCKETS, CS219_STATES, pack_loss_version, residue_histogram
 from sweep import NEAR_PEAK, confirmed, write_table
+import profiles
 
 
 def measured_budget(calibration, source, hours, efficiency, active_hours, loss_version, chunk):
@@ -149,7 +150,7 @@ def index_coordinates(pack):
     (dest / "manifest.json").write_text(json.dumps(report, indent=2, sort_keys=True))
 
 
-def materialize(pool, out, indices, info):
+def materialize(pool, out, indices, info, profile_root=None):
     parent = json.loads((pool / "manifest.json").read_text())
     off = np.memmap(pool / "train/offsets.bin", mode="r", dtype="<i8")
     tracks = {
@@ -187,7 +188,9 @@ def materialize(pool, out, indices, info):
             (total + np.cumsum(lengths)).astype("<i8").tofile(ofs)
             total += int(lengths.sum())
     for split in ("valid", "test"):
-        shutil.copytree(pool / split, out / split)
+        shutil.copytree(
+            pool / split, out / split, ignore=shutil.ignore_patterns("profile_keys.bin")
+        )
     src = sqlite3.connect((pool / "identity.sqlite").resolve().as_uri() + "?mode=ro", uri=True)
     db = sqlite3.connect(out / "identity.sqlite")
     db.execute(src.execute("SELECT sql FROM sqlite_master WHERE name='ids'").fetchone()[0])
@@ -220,6 +223,10 @@ def materialize(pool, out, indices, info):
     if "cs219_states" in parent:
         report.update(dataset=parent["dataset"], cs219_states=parent["cs219_states"])
         report["train_aa_cs219_counts"] = aa_cs_counts.tolist()
+    if profile_root is not None:
+        report["profiles"] = profiles.attach(
+            profile_root, pool, out, selected, info["source"]["profiles"]
+        )
     (out / "manifest.json").write_text(json.dumps(report, indent=2, sort_keys=True))
     if "cs219_states" in parent:
         index_coordinates(out)
@@ -234,6 +241,11 @@ def main():
     mode.add_argument("--calibration-size", type=int)
     mode.add_argument("--calibration", type=Path)
     p.add_argument("--seed", type=int, default=7)
+    p.add_argument(
+        "--profiles",
+        type=Path,
+        help="pinned companion directory with build/manifest.json and data/",
+    )
     p.add_argument("--hours-per-arm", type=float, default=400)
     p.add_argument(
         "--wall-days",
@@ -283,6 +295,11 @@ def main():
     order = np.flatnonzero(allowed).astype(np.int32)
     np.random.default_rng(a.seed).shuffle(order)
     parent = json.loads((a.pool / "manifest.json").read_text())
+    if a.profiles:
+        if "profile_key_sha256" not in parent or "cs219_states" not in parent:
+            raise ValueError("rebuild the base pool with uniref.py before attaching profiles")
+        _, source["profiles"] = profiles.inventory(a.profiles)
+        parent["profiles"] = source["profiles"]
     loss_version = pack_loss_version(parent)
     if loss_version < 4:
         cap = 15_000_000 - sum(parent["splits"][s]["rows"] for s in ("valid", "test"))
@@ -391,7 +408,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=a.out.parent) as t:
         root = Path(t) / "pack"
         root.mkdir()
-        train = materialize(a.pool, root, rows, info)
+        train = materialize(a.pool, root, rows, info, a.profiles)
         if trials is not None:
             write_table(root / "calibration.csv", trials)
             print(

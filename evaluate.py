@@ -10,9 +10,16 @@ import torch
 import torch.nn.functional as F
 from batches import Corpus
 from model import load_checkpoint_model
-from objectives import LONG_RANGE, distance_angstrom, distance_scores, full_distance
+from objectives import (
+    LONG_RANGE,
+    distance_angstrom,
+    distance_scores,
+    full_distance,
+    profile_kl,
+    profile_weight,
+)
 from torch import nn
-from protocol import CS219_STATES, GEOMETRY, residue_histogram
+from protocol import CS219_STATES, GEOMETRY, PROFILE_VERSION, residue_histogram
 from validation import MaskedPanel, SEED
 
 
@@ -166,6 +173,53 @@ def score(model, probe, data, panel, nll_sums, device, baselines, calibration=No
         yield result
 
 
+@torch.inference_mode()
+def profile_metrics(model, data, panel, device):
+    """Diagnostic for the trained heads only, using the same fixed corruption as validation."""
+    totals = {
+        name: torch.zeros(3, device=device, dtype=torch.float64)
+        for name in ("aa_profile", "three_di_profile")
+    }
+    visible = torch.zeros(5, device=device, dtype=torch.float64)
+    for rows, ids, valid, labels in panel.batches:
+        output = model(ids, valid, objectives={"profiles"}, return_hidden=False)
+        aa_p, aa_n, di_p, di_n = data.profile_targets(rows, ids.size(1), device)
+        for name, p, n, include in (
+            ("aa_profile", aa_p, aa_n, valid),
+            ("three_di_profile", di_p, di_n, valid),
+        ):
+            mean, mass, count = profile_kl(output[name], p, n, include)
+            totals[name] += torch.stack((mean * mass, mass, count))
+        # Restrict the copy comparison to uncorrupted, unselected positions.
+        weight = profile_weight(aa_n, valid & (labels == -100))
+        index = ids.clamp_max(19).unsqueeze(-1)
+        true_alt = 1 - aa_p.gather(-1, index).squeeze(-1).float() / 255.0
+        pred_alt = 1 - output["aa_profile"].float().softmax(-1).gather(-1, index).squeeze(-1)
+        visible += torch.stack(
+            (
+                (weight > 0).sum(),
+                weight.sum(),
+                (weight * true_alt).sum(),
+                (weight * pred_alt).sum(),
+                (weight * (pred_alt - true_alt).abs()).sum(),
+            )
+        )
+    result = {}
+    for name, values in totals.items():
+        total, mass, count = values.tolist()
+        result[name] = dict(kl_nats=total / mass if mass else None, weight=mass, labels=int(count))
+    count, mass, true, pred, error = visible.tolist()
+    result["aa_visible"] = dict(
+        labels=int(count),
+        weight=mass,
+        true_alternative_mass=true / mass if mass else None,
+        predicted_alternative_mass=pred / mass if mass else None,
+        copy_mae=true / mass if mass else None,
+        model_mae=error / mass if mass else None,
+    )
+    return result
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("pack", type=Path)
@@ -243,6 +297,8 @@ def main():
         summary[f"macro_{key}_gain_over_aa_only"] = (
             summary[f"macro_{key}"] - summary[f"macro_{key}_aa_only"] if labeled else None
         )
+    if version == PROFILE_VERSION and ck["signature"]["arm"] == "joint":
+        summary["native_profiles"] = profile_metrics(model, data, panel, a.device)
     (a.out / "summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary))
 

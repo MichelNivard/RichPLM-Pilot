@@ -13,6 +13,8 @@ from protocol import (
     LOSS_VERSION,
     OPTIONAL,
     PRIMARY,
+    PROFILE_K,
+    PROFILE_VERSION,
     TOKEN_HEADS,
 )
 
@@ -154,6 +156,23 @@ def full_distance(model, hidden, xyz, valid, loss_version=LOSS_VERSION):
     return protein_mean(errors, use)
 
 
+def profile_weight(depth, include):
+    extra = (depth.float() - 1).clamp_min(0)
+    return include * (extra / (extra + PROFILE_K))
+
+
+def profile_kl(logits, target, depth, include):
+    """Forward KL in nats, summed relative weights normalized within each task."""
+    prob = target.float() / 255.0
+    weight = profile_weight(depth, include)
+    # Zero-mass rows are missing. F.kl_div uses xlogy, including at zero.
+    kl = F.kl_div(logits.float().log_softmax(-1), prob, reduction="none").sum(-1)
+    mass = weight.sum()
+    # A single depth-two label has mass 0.2. Do not round its denominator up to 1.
+    mean = (weight * kl).sum() / torch.where(mass > 0, mass, 1.0)
+    return mean, mass, (weight > 0).sum()
+
+
 def step_loss(
     model,
     batch,
@@ -169,7 +188,11 @@ def step_loss(
         raise ValueError("arm incompatible with the requested loss version")
     geometry = arm in GEOMETRY
     use_cs219 = arm in ("joint", "tokens") and loss_version >= 4
-    if use_cs219 and (len(batch) != 5 or batch[4] is None):
+    use_profiles = arm == "joint" and loss_version == PROFILE_VERSION
+    if use_profiles and (len(batch) != 6 or batch[5] is None):
+        raise ValueError("missing aligned profile targets")
+    profiles = batch[5] if use_profiles else None
+    if use_cs219 and (len(batch) < 5 or batch[4] is None):
         raise ValueError("missing aligned CS219 targets")
     aa, valid, ss, xyz = batch[:4]
     if geometry and xyz is None:
@@ -194,7 +217,11 @@ def step_loss(
         ss = ss[rows] if ss is not None else None
         cs = cs[rows] if cs is not None else None
         xyz = xyz[rows] if xyz is not None else None
+        if use_profiles:
+            profiles = tuple(t[rows] for t in profiles)
         if start == stop:
+            if use_profiles:
+                profiles = tuple(torch.zeros_like(t) for t in profiles)
             # Empty shards must take part in DDP with a finite, zero-weight forward.
             selected = torch.zeros_like(selected)
             if ss is not None:
@@ -207,6 +234,8 @@ def step_loss(
     heads = {"3di"} if structural else set()
     if use_cs219:
         heads.add("cs219")
+    if use_profiles:
+        heads.add("profiles")
     output = model(
         inputs,
         valid,
@@ -231,6 +260,17 @@ def step_loss(
     if use_cs219:
         losses["cs219"] = label_ce(output["cs219_logits"], cs, valid, "cs219")
         counts["cs219_labels"] = weights["cs219"]
+    if use_profiles:
+        aa_prob, aa_depth, di_prob, di_depth = profiles
+        # Dense supervision includes visible and conserved sites in both alphabets.
+        for name, prob, depth, include in (
+            ("aa_profile", aa_prob, aa_depth, valid),
+            ("three_di_profile", di_prob, di_depth, valid),
+        ):
+            losses[name], weights[name], counts[name + "_labels"] = profile_kl(
+                output[name], prob, depth, include
+            )
+            counts[name + "_weight"] = weights[name]
     if geometry:
         h = output["hidden"]
         if loss_version == 1:
@@ -277,7 +317,8 @@ def step_loss(
         )
         dist.all_reduce(stats)
         n = len(values)
-        denom = stats[n : 2 * n].clamp_min(1)
+        denom = stats[n : 2 * n]
+        denom = torch.where(denom > 0, denom, 1.0)
         means = stats[:n] / denom
         loss = (values * local / denom).mean() * shard[1]
         parts = dict(zip(losses, means))
