@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Usage: bash submit.sh calibrate|train|valid|test ACCOUNT PACK GEOMETRY RUNS
+# Usage: bash submit.sh calibrate|train|follow|extend|valid|test|external ACCOUNT PACK GEOMETRY RUNS
 set -euo pipefail
-if [[ $# != 5 ]]; then echo "Usage: bash submit.sh calibrate|train|valid|test ACCOUNT PACK GEOMETRY RUNS" >&2; exit 2; fi
+if [[ $# != 5 ]]; then echo "Usage: bash submit.sh calibrate|train|follow|extend|valid|test|external ACCOUNT PACK GEOMETRY RUNS" >&2; exit 2; fi
 MODE="$1"
 account="$2"
 PACK="$(realpath "$3")"
@@ -21,6 +21,20 @@ submit() {
       --job-name="rplm-$MODE-${GPUS}g${variant:-}-$ARM" --output="$RUNS/%x-%j.log" "$@" "$KIT/anvil.sbatch"
 }
 export ARM GPUS TOKENS CHUNK_MINUTES
+# Optional foreground watcher on the submission host. No GPU waits for accounting.
+if [[ $MODE == follow ]]; then
+    while true; do
+        action=$("$PYTHON" "$KIT/followup.py" "$PACK" "$GEO" "$RUNS")
+        case "$action" in
+            done) echo "Conditional training finished"; exit 0 ;;
+            waiting) ;;
+            distance|tokens) bash "$KIT/submit.sh" extend "$account" "$PACK" "$GEO" "$RUNS" ;;
+            *) exit 2 ;;
+        esac
+        sleep 300
+    done
+fi
+
 case "$MODE" in
     calibrate)
         read -r -a layouts <<< "${LAYOUTS:-1 2 4}"
@@ -44,21 +58,39 @@ case "$MODE" in
                 echo "calibrate $ARM $CAL_LAYOUT: $jid"
             done
         done ;;
-    train)
-        read -r GPUS total_minutes chunk kind < <("$PYTHON" - "$PACK" <<'PYTHON'
+    train|extend)
+        arms=(mlm joint)
+        if [[ $MODE == extend ]]; then
+            next=$("$PYTHON" "$KIT/followup.py" "$PACK" "$GEO" "$RUNS")
+            case "$next" in
+                done|waiting) echo "$next"; exit 0 ;;
+                distance|tokens) arms=("$next") ;;
+                *) exit 2 ;;
+            esac
+            MODE=train
+        fi
+        read -r GPUS total_minutes chunk kind batch < <("$PYTHON" - "$PACK" <<'PYTHON'
 import json, math, sys
 from pathlib import Path
 selection = json.loads((Path(sys.argv[1]) / 'manifest.json').read_text()).get('selection', {})
 g = selection.get('settings', {}).get('gpus', 1)
-print(g, math.floor(60 * selection.get('hours_per_arm', 400) / g), selection.get('chunk_hours', 48), selection.get('kind', 'legacy'))
+print(g, math.floor(60 * selection.get('hours_per_arm', 400) / g), selection.get('chunk_hours', 48), selection.get('kind', 'legacy'), selection.get('settings', {}).get('batch', 8192))
 PYTHON
 )
         [[ "$chunk" =~ ^([1-9]|[1-3][0-9]|4[0-8])$ && "$total_minutes" -ge 1 ]] || { echo "Invalid reservation plan in manifest" >&2; exit 2; }
         if [[ "$kind" == production && "${TRAIN_PASSES:-1}" != 1 ]]; then echo "Production requires one matched pass" >&2; exit 2; fi
+        if [[ "$kind" == production ]]; then
+            export PADDED_TOKENS="$batch" DISTANCE_MODE=full
+        fi
         target=(--passes "${TRAIN_PASSES:-1}")
         if [[ "${TRAIN_PASSES:-1}" == auto ]]; then target=(--calibration "$RUNS/calibrate"); fi
         TOKENS="$("$PYTHON" "$KIT/budget.py" "$PACK" "${target[@]}" --token-value)"
-        for ARM in mlm joint; do
+        for ARM in "${arms[@]}"; do
+            # The third arm may use up to 400h. If it finishes within 200h,
+            # a fourth reservation of at most 200h still fits the 800h ceiling.
+            if [[ $ARM == tokens && $total_minutes -gt $((12000 / GPUS)) ]]; then
+                total_minutes=$((12000 / GPUS))
+            fi
             dest="$RUNS/train/$ARM"
             mkdir -p "$dest"
             [[ ! -e "$dest/final.pt" ]] || continue
@@ -91,6 +123,20 @@ PYTHON
     valid|test)
         GPUS=1
         for ARM in mlm joint; do test -f "$RUNS/train/$ARM/final.pt"; done
-        for ARM in mlm joint; do submit 480; done ;;
+        for ARM in mlm joint; do submit 480; done
+        for ARM in distance tokens; do
+            if [[ -f "$RUNS/train/$ARM/final.pt" ]]; then submit 120; fi
+        done ;;
+    external)
+        : "${CATALOG:?export CATALOG before submitting external tasks}"
+        for ARM in mlm joint; do test -f "$RUNS/train/$ARM/final.pt"; done
+        export EXTRA_ARM=""
+        sbatch -A "$account" --output="$RUNS/external-%A_%a.log" "$KIT/external.sbatch"
+        for EXTRA_ARM in distance tokens; do
+            if [[ -f "$RUNS/train/$EXTRA_ARM/final.pt" ]]; then
+                sbatch -A "$account" --array=0-3%2 --time=02:00:00 \
+                    --output="$RUNS/external-%A_%a.log" "$KIT/external.sbatch"
+            fi
+        done ;;
     *) echo "Unknown mode: $MODE" >&2; exit 2 ;;
 esac

@@ -15,7 +15,8 @@ from parallel import ShardedObjective, checkpoint_rng
 from batches import Corpus
 from fetch import sha256
 from model import Preset, ProteinTransformer
-from objectives import LOSS_VERSION, step_loss
+from objectives import step_loss
+from protocol import GEOMETRY, LINEAR_MSE_SCALE, LOSS_VERSION, OPTIONAL, PRIMARY, TOKEN_HEADS
 from validation import PERCENT, ValidationCurve
 
 
@@ -29,7 +30,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pack", type=Path)
     parser.add_argument("run", type=Path)
-    parser.add_argument("--arm", choices=("mlm", "3di", "joint"), required=True)
+    parser.add_argument("--arm", choices=PRIMARY + OPTIONAL + ("3di",), required=True)
     parser.add_argument("--geometry", type=Path)
     parser.add_argument(
         "--tokens",
@@ -42,7 +43,7 @@ def main():
     parser.add_argument(
         "--distance-mode",
         choices=("full", "sampled"),
-        help="joint arm geometry loss (new runs default to full)",
+        help="geometry loss for joint and distance arms (new runs default to full)",
     )
     parser.add_argument("--pairs", type=int, default=256, help="proposals per crop in sampled mode")
     parser.add_argument("--device", default="cuda")
@@ -67,8 +68,8 @@ def main():
     args = parser.parse_args()
     if args.geometry is None and (args.pack / "geometry/manifest.json").is_file():
         args.geometry = args.pack / "geometry"
-    if args.arm == "joint" and not args.geometry:
-        parser.error("joint requires a completed geometry pack")
+    if args.arm in GEOMETRY and not args.geometry:
+        parser.error("distance objectives require a completed geometry pack")
     if min(args.tokens, args.padded_tokens, args.pairs, args.save_every, args.log_every) < 1:
         parser.error("budgets and intervals must be positive")
     started = time.monotonic()
@@ -87,13 +88,15 @@ def main():
     torch.set_float32_matmul_precision("high")
     preset = Preset(32, 2, 4, 128, 8) if args.tiny else Preset()
     data = Corpus(args.pack, "train", args.geometry)
+    if args.arm in OPTIONAL and (data.loss_version < 5 or args.calibration):
+        parser.error("optional arms need a v5 UniRef30 pack after primary calibration")
     model = ProteinTransformer(preset, cs219=data.loss_version >= 4).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=0.01, fused=use_cuda)
     manifest = json.loads((args.pack / "manifest.json").read_text())
     selection = manifest.get("selection", {})
     if selection.get("kind") == "production" and not args.calibration:
-        if data.loss_version >= 4 and args.arm not in ("mlm", "joint"):
-            parser.error("UniRef30 production uses only the matched mlm and joint arms")
+        if data.loss_version >= 4 and args.arm not in PRIMARY + OPTIONAL:
+            parser.error("invalid UniRef30 production arm")
         expected = selection["settings"]
         compiled = expected.get("compile", False)
         if args.compile is not None and args.compile != compiled:
@@ -115,7 +118,7 @@ def main():
             )
         if use_cuda and torch.cuda.get_device_name(device) != expected["gpu"]:
             parser.error("production GPU model differs from calibration")
-    if args.arm == "joint" and not (data.ptr >= 0).any():
+    if args.arm in GEOMETRY and not (data.ptr >= 0).any():
         raise ValueError("no coordinate coverage; inspect the join before training")
     signature = dict(
         arm=args.arm,
@@ -149,7 +152,11 @@ def main():
         ck = torch.load(latest, map_location="cpu", weights_only=False)
         # A resumed run must keep the objective used for its preceding updates.
         signature["loss_version"] = ck["signature"].setdefault("loss_version", 1)
-        versions = (LOSS_VERSION,) if data.loss_version >= 4 else (1, 2, 3)
+        versions = (4, LOSS_VERSION) if data.loss_version >= 4 else (1, 2, 3)
+        if args.arm in OPTIONAL:
+            versions = (LOSS_VERSION,)
+        if args.calibration and signature["loss_version"] != data.loss_version:
+            raise ValueError("start fresh calibration after changing the objective")
         if signature["loss_version"] not in versions:
             raise ValueError("checkpoint objectives incompatible with this pack")
         if (
@@ -157,7 +164,7 @@ def main():
             and signature["loss_version"] != selection["settings"]["loss_version"]
         ):
             raise ValueError("checkpoint and production calibration used different objectives")
-        if args.arm == "joint":
+        if args.arm in GEOMETRY:
             previous_mode = ck["signature"].get("distance_mode", "sampled")
             ck["signature"]["distance_mode"] = previous_mode
             distance_mode = args.distance_mode or previous_mode
@@ -174,7 +181,7 @@ def main():
             torch.cuda.set_rng_state(state["cuda"], device)
         step, tokens, epoch, cursor, proteins = ck["position"]
         del ck
-    elif args.arm == "joint":
+    elif args.arm in GEOMETRY:
         signature["distance_mode"] = distance_mode
 
     def save():
@@ -228,10 +235,10 @@ def main():
                 continue
             batch = data.get(
                 rows,
-                args.arm != "mlm",
-                args.arm == "joint",
+                args.arm in TOKEN_HEADS,
+                args.arm in GEOMETRY,
                 device,
-                want_cs219=args.arm == "joint" and data.loss_version >= 4,
+                want_cs219=args.arm in ("joint", "tokens") and data.loss_version >= 4,
             )
             n = int(data.length[rows].sum())
             # Same warmup and cosine decay at the same biological token count in both arms.
@@ -258,7 +265,7 @@ def main():
                         loss_version=signature["loss_version"],
                     )
                 )
-            if step == 0 and args.arm == "joint" and parts["eligible_pairs"].item() == 0:
+            if step == 0 and args.arm in GEOMETRY and parts["eligible_pairs"].item() == 0:
                 raise ValueError(
                     "first update has no geometry labels; increase coverage or batch size"
                 )
@@ -288,6 +295,9 @@ def main():
                     peak_GiB=torch.cuda.max_memory_allocated(device) / 2**30 if use_cuda else 0,
                     **{key: float(val) for key, val in parts.items()},
                 )
+                if "distance_long_linear" in row:
+                    row["distance_long_mse_A2"] = row["distance_long_linear"] / LINEAR_MSE_SCALE
+                    row["distance_long_linear_scale"] = LINEAR_MSE_SCALE
                 if rank == 0:
                     print(json.dumps(row), flush=True)
                     with (args.run / "steps.jsonl").open("a") as out:

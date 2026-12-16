@@ -1,4 +1,4 @@
-"""Fixed-mask AA evaluation and identical fresh frozen-backbone probes for both arms."""
+"""Fixed-mask AA evaluation and identical fresh frozen-backbone probes for all arms."""
 
 import argparse
 import csv
@@ -10,9 +10,9 @@ import torch
 import torch.nn.functional as F
 from batches import Corpus
 from model import load_checkpoint_model
-from objectives import LONG_RANGE, distance_scores, full_distance
+from objectives import LONG_RANGE, distance_angstrom, distance_scores, full_distance
 from torch import nn
-from protocol import CS219_STATES, residue_histogram
+from protocol import CS219_STATES, GEOMETRY, residue_histogram
 from validation import MaskedPanel, SEED
 
 
@@ -38,7 +38,7 @@ def probe_batch(data, rows, device):
     return aa, good, labels, xyz
 
 
-def probe_fit(model, probe, data, steps, seed, device):
+def probe_fit(model, probe, data, steps, seed, device, version):
     if not (data.ptr >= 0).any():
         raise ValueError("no training crops with confident coordinates for the probe")
     opt = torch.optim.AdamW(probe.parameters(), lr=0.001)
@@ -48,7 +48,7 @@ def probe_fit(model, probe, data, steps, seed, device):
             aa, good, labels, xyz = probe_batch(data, rows, device)
             with torch.no_grad():
                 hidden = model(aa, good)["hidden"]
-            loss, _ = full_distance(probe, hidden, xyz, good)
+            loss, _ = full_distance(probe, hidden, xyz, good, version)
             for name, head in probe.heads.items():
                 target = labels[name].flatten()
                 ce = F.cross_entropy(head(hidden).flatten(0, 1), target, reduction="sum")
@@ -76,8 +76,44 @@ def residue_baseline(pack, train, device, name):
     return torch.as_tensor(states, device=device), int(counts.sum(0).argmax())
 
 
+class DistanceCalibration:
+    """Pool errors by true long-range distance without storing individual pairs."""
+
+    def __init__(self, device, native):
+        self.edges = torch.tensor([8, 20, 40, 64], device=device, dtype=torch.float32)
+        self.stats = {
+            name: torch.zeros(5, 5, device=device, dtype=torch.float64)
+            for name in (("probe", "trained") if native else ("probe",))
+        }
+
+    def add(self, name, target, scores):
+        predicted = distance_angstrom(scores)
+        error = predicted - target
+        values = torch.stack(
+            (torch.ones_like(target), target, predicted, error.abs(), error.square()), 1
+        )
+        bins = torch.bucketize(target, self.edges, right=True)
+        self.stats[name].index_add_(0, bins, values.double())
+
+    def rows(self):
+        for name, stats in self.stats.items():
+            for label, (n, true, pred, absolute, squared) in zip(
+                ("[0,8)", "[8,20)", "[20,40)", "[40,64)", "[64,inf)"), stats.tolist()
+            ):
+                yield dict(
+                    head=name,
+                    true_range_A=label,
+                    pairs=int(n),
+                    true_mean_A=true / n if n else None,
+                    predicted_mean_A=pred / n if n else None,
+                    bias_A=(pred - true) / n if n else None,
+                    mae_A=absolute / n if n else None,
+                    rmse_A=(squared / n) ** 0.5 if n else None,
+                )
+
+
 @torch.inference_mode()
-def score(model, probe, data, panel, nll_sums, device, baselines):
+def score(model, probe, data, panel, nll_sums, device, baselines, calibration=None):
     for row in range(len(data.length)):
         aa, good, labels, xyz = probe_batch(data, np.array([row]), device)
         hidden = model(aa, good)["hidden"]
@@ -115,6 +151,12 @@ def score(model, probe, data, panel, nll_sums, device, baselines):
             )
             k = min(length // 5, len(i))
             if k:
+                if calibration is not None:
+                    target = (coord[i] - coord[j]).norm(dim=1)
+                    calibration.add("probe", target, pred[i, j])
+                    if "trained" in calibration.stats:
+                        native = distance_scores(model, hidden[:, :length], sep)[0]
+                        calibration.add("trained", target, native[i, j])
                 selected_pairs = pred[i, j].topk(k, largest=False).indices
                 contacts = (coord[i[selected_pairs]] - coord[j[selected_pairs]]).norm(dim=1) < 8
                 result.update(
@@ -146,12 +188,24 @@ def main():
     torch.manual_seed(a.seed)
     train = Corpus(a.pack, "train", a.geometry)
     probe = Probe(model.preset.width, cs219=train.loss_version >= 4).to(a.device)
-    probe_fit(model, probe, train, a.probe_steps, a.seed, a.device)
+    version = ck["signature"].get("loss_version", 1)
+    probe_fit(model, probe, train, a.probe_steps, a.seed, a.device, version)
     data = Corpus(a.pack, a.split, a.geometry)
     baselines = {name: residue_baseline(a.pack, train, a.device, name) for name in probe.heads}
     panel = MaskedPanel(data, a.device, a.seed)
-    results = list(score(model, probe, data, panel, panel.score(model), a.device, baselines))
+    calibration = None
+    if version >= 5:
+        calibration = DistanceCalibration(a.device, ck["signature"]["arm"] in GEOMETRY)
+    results = list(
+        score(model, probe, data, panel, panel.score(model), a.device, baselines, calibration)
+    )
     a.out.mkdir(parents=True, exist_ok=True)
+    if calibration is not None:
+        rows = list(calibration.rows())
+        with (a.out / "distance_calibration.csv").open("w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=rows[0])
+            writer.writeheader()
+            writer.writerows(rows)
     with (a.out / "proteins.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=results[0])
         writer.writeheader()

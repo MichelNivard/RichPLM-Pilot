@@ -1,8 +1,8 @@
-# A two-arm test of structural and evolutionary supervision
+# A matched test of structural and evolutionary supervision
 
 **Question.** At the same AA training exposure, does teaching a sequence encoder structural states, long-range geometry and compressed evolutionary profiles improve what it learns from a single sequence? The baseline is a conventional masked protein language model trained from scratch. Both encoders start with the same weights and train on the same ordered sequences, crops, AA masks and token-indexed learning-rate schedule. Both carry the same heads. Each active loss updates the shared encoder from the first optimizer step.
 
-## What changes between the two runs
+## Primary comparison
 
 | Component | Sequence MLM | Joint model |
 |---|---|---|
@@ -10,21 +10,51 @@
 | Masked-AA loss | 15% selected, 80/10/10 mask/random/keep | Identical |
 | 3Di target | — | Cross-entropy over 20 states at every labeled residue in the crop |
 | CS219 target | — | Cross-entropy over 219 evolutionary profile states at every labeled residue in the crop |
-| Pair geometry | — | Global and long-range (sequence separation ≥24) Cα distance losses from one symmetric head with 128-dimensional projections |
+| Pair geometry | — | Global log, long-range log and long-range linear Cα distance losses from one symmetric head with 128-dimensional projections |
 | Encoder | 16 pre-norm layers, width 768, 12 heads, FFN 3,072, 512-position maximum | Identical |
-| Default weighting | AA × 1 | ⅕ each for masked AA, 3Di, CS219, global distance and long-range distance |
+| Default weighting | AA × 1 | ⅙ each for masked AA, 3Di, CS219 and the three distance terms |
 
-Both arms instantiate the same 114,214,915 parameters. Every pre-norm Transformer layer has full bidirectional self-attention over the crop. The encoder uses learned absolute positions, GELU feed-forward layers and a single residual stream. Only the MLM classifier runs for sequence-only training. Both arms use the same AA corruption, model initialization and dropout seed policy.
+If training finishes within the thresholds below, two additional runs use the same data and settings. The `distance` arm averages MLM and the three distance losses (¼ each). The `tokens` arm averages MLM, 3Di and CS219 (⅓ each). With four runs the design crosses the presence of the geometry and token objectives. Compare each against MLM at the same exposure. Removing terms also changes the coefficient of every retained term. These comparisons address the two groups of losses as training recipes. They cannot isolate the effect of CS219 alone or the new linear distance term alone.
+
+Every arm instantiates the same 114,214,915 parameters. Every pre-norm Transformer layer has full bidirectional self-attention over the crop. The encoder uses learned absolute positions, GELU feed-forward layers and a single residual stream. Only the MLM classifier runs for sequence-only training. All arms use the same AA corruption, model initialization and dropout seed policy.
 
 CS219 discretizes evolutionary profile columns. Its 219 logits come from a linear projection of the final hidden state, parallel to the MLM and 3Di classifiers. A profile state is a lossy summary of a full MSA-derived column. Keeping separate outputs lets the encoder learn from a compressed label without requiring the MLM probability vector to reproduce that compression. Both dense classifiers average cross-entropy over their own valid labels, including visible AA positions. The 3Di undefined value 20 and CS219 ANY value 219 carry no loss. The two masks are independent.
 
 3Di describes the tertiary environment of one residue. Two residues with similar local states can still be far apart. The pair objective asks where sequence-distant residues sit relative to one another. We never feed a ground-truth 3Di token into the encoder, even at unmasked residues. This avoids revealing a masked amino acid through an aligned structural input. A single forward pass on corrupted AA inputs serves all objectives. The native AA remains available at most positions. For both alphabets we compare a fresh frozen-encoder probe to training-fitted global and per-AA majority states.
 
-The pack stores three centered float16 Cα coordinates per residue. For each crop with at least two finite, confident coordinates (pLDDT ≥70), the joint arm reconstructs distances in the minibatch and supervises **every unordered pair** of those residues. This includes adjacent residues and sequence-distant pairs. For $m$ confident residues there are $m(m-1)/2$ labels. Each target is $\log(1+\min(d,64))$, with the Cα distance $d$ measured in Å. A second reduction takes only pairs at sequence separation ≥24. Both reductions use the same predicted scores, targets and squared errors. Each term averages within a protein and then across proteins with usable pairs for that term. A protein with only short-range labels contributes to the global mean. If a batch has no labels for a distance term, its contribution is zero and the five coefficients stay fixed. This keeps a longer chain from receiving quadratic weight solely because it contains more pairs. A crop without usable coordinates still contributes its AA, 3Di and CS219 losses.
+The pack stores three centered float16 Cα coordinates per residue. Both geometry arms reconstruct every confident unordered pair in each crop using one target map. With $m$ endpoints at pLDDT ≥70, the global set $G$ has $m(m-1)/2$ pairs. The long-range set $R$ is the subset at $|i-j|\geq24$. For raw symmetric head score $z$, use $\hat d=10\,\mathrm{softplus}(z)$ in Å. This gives a positive, unbounded distance with a stable gradient for large scores. All targets and predictions are uncapped. With distances in Å, the three losses are
+
+$$
+L_G=\operatorname{mean}_G[(\log(1+\hat d)-\log(1+d))^2],
+\quad L_R=\operatorname{mean}_R[(\log(1+\hat d)-\log(1+d))^2],
+\quad L_{R,\mathrm{linear}}=\operatorname{mean}_R[(\hat d-d)^2]/256.
+$$
+
+Each term averages squared errors within a protein and then averages eligible proteins. When the batch has no eligible protein for a term, that term contributes zero and the coefficients stay fixed. Nearby pairs enter the global term alone. Sequence-distant pairs enter all three terms, even when close in space.
+
+The raw long-range mean squared error is in Å². Multiplying by 1/256 before averaging the active terms limits its influence on early updates. Squared error still favours the conditional mean for ambiguous pairs. Assess the native head's signed error by true distance on validation, especially below 8 Å and above 64 Å. In `distance_calibration.csv`, positive `bias_A` means overprediction. These diagnostic averages pool pairs within bins. Comparing errors conditioned on true distance describes compression of the predictions. It does not by itself establish statistical miscalibration conditional on predictions. Compare the fresh probes across arms and use the native heads only for diagnostics within geometry-trained arms.
 
 The distance head projects each residue embedding to two vectors of width 128, averages the two endpoint orderings and adds a learned sequence-separation bias. This parameterization can score a complete map. Its width places no limit on how many pairs receive supervision. Batched matrix multiplication constructs scores without a pair-by-128 feature tensor. The score and target matrices require memory proportional to the squared crop length. These matrices exist only during the batch, and the 512-residue cap bounds their size.
 
-For a cheaper approximation, `--distance-mode sampled` draws 256 unordered pair proposals uniformly with replacement per crop and filters for confidence. The global term uses every eligible proposal and the long-range term uses the eligible proposals at separation ≥24. This reduces pair-head computation and introduces sampling variance. The wall-time difference needs to be measured with the final pack on the H100. Probe fitting follows the same evaluation protocol for both frozen encoders. Each fresh distance probe fits the global distance error over all eligible pairs, and the primary contact test ranks only pairs separated by ≥24 residues. AlphaFold confidence filtering is residue-level and does not resolve uncertain inter-domain orientation.
+For local checks outside production, `--distance-mode sampled` draws 256 unordered pair proposals uniformly with replacement per crop and filters for confidence. The global term uses every eligible proposal and both long-range terms use the eligible proposals at separation ≥24. This reduces pair-head computation and introduces sampling variance. The wall-time difference needs to be measured with the final pack on the H100. Probe fitting follows the same evaluation protocol for both frozen encoders. Each fresh distance probe fits the global log-distance error over all eligible pairs, and the primary contact test ranks only pairs separated by ≥24 residues. AlphaFold confidence filtering is residue-level and does not resolve uncertain inter-domain orientation.
+
+## Choosing the linear loss scale
+
+We measured the Euclidean norm of the gradient of each loss with respect to the final encoder outputs. For each batch, divide the raw long-range Å² norm by the median norm of MLM, 3Di, CS219, global log and long-range log. The median of these eight ratios was 252.1. A fixed 16 Å scale gives a divisor of 256 and a median ratio of 0.985. Relative to the norm of the **sum** of the other five gradients, the scaled gradient ranged from 0.20 to 0.37. These ratios describe the initialization of the joint model on one shard. They do not guarantee balanced gradients during training or measure the effect of each loss on a subsequent optimizer update. A separate 512-token batch from the small smoke-test pack gave a scaled ratio of 4.74 relative to the median individual loss and 0.61 relative to the other five gradients combined. Individual batches can vary substantially.
+
+| Padded tokens | Batches | Protein presentations | Residues | Median ratio before scaling | After scaling |
+|---:|---:|---:|---:|---:|---:|
+| 1,024 | 6 | 37 | 4,870 | 200.8 | 0.78 |
+| 8,192 | 2 | 96 | 13,160 | 312.9 | 1.22 |
+
+The CPU audit used the 114M model at seed 7 with training dropout, on an 8,192-row pack drawn from the first verified shard's training pool with `np.random.default_rng(7).choice(93128, 8192, replace=False)`. The six small batches covered all length buckets. The two larger batches had bucket ceilings of 256 and 128 residues. The same protein can occur under both batching schemes. No weights were updated. Optional commands to repeat the check on your calibration pack follow.
+
+```bash
+python check_scale.py "$cal"
+python check_scale.py "$cal" --padded-tokens 8192 --max-batches 2
+```
+
+Training uses a fixed scalar in `protocol.py`. There is no gradient audit in the training loop. The raw metric `distance_long_mse_A2` remains in Å² and the validation CSV uses Å throughout. Monitor both the raw and scaled errors with the held-out MLM trajectory.
 
 ## Data sources
 
@@ -51,22 +81,17 @@ For a cheaper approximation, `--distance-mode sampled` draws 256 unordered pair 
 
 | Use | Ceiling | Decision |
 |---|---:|---|
-| MLM baseline | 400 h | One whole pass over the shared training split |
-| Joint model | 400 h | Identical data and initialization |
+| Training | 800 h | Two primary arms and up to two conditional runs, all with identical exposure |
 | Calibration and sizing | 20 h | Compare eager and compiled PyTorch on 1, 2 and 4 H100s per arm, splitting 20 GPU-hours across all trials. |
 | Evaluation | 120 h | Held-out masked AA and shared frozen probes first, external experimental transfer next |
 | Recovery or confirmatory work | 60 h | Cover interruptions or a matched short-seed replication following the primary result |
 | **Total** | **1,000 h** | These are spending ceilings. Surplus can stay unspent. |
 
-At mean retained length 220, one full 5M pass is approximately 1.10B real residues **per arm**. A 15M pass is approximately 3.30B. These estimates include negligible rounding for held-out rows. The planner uses actual training residue counts. With 400 h and 10% headroom the slower arm needs ~849 residues/s for one 5M pass, or ~2,547 residues/s for one 15M pass. Three passes at 5M cost about the same token exposure as one pass at 15M. They test different scientific questions about diversity and repeat exposure.
+**Conditional allocation.** The primary pair can spend up to 400 GPU-hours apiece. When both complete in ≤200 GPU-hours each, the distance arm gets up to 400. When all three finish in ≤200 each, the token arm gets up to 200. The worst-case totals are 400 + 400, 200 + 200 + 400 or 200 + 200 + 200 + 200. The launcher counts actual elapsed time multiplied by allocated GPUs for all registered attempts, including failed ones. Each arm must finish the original pass. Only the two primary arms enter the throughput race and calendar estimates. Optional runs start sequentially after their prerequisites finish. Reserve six evaluation jobs per arm at eight hours per primary job and two hours per optional job.
 
-| Illustrative slower-arm rate | Usable tokens per arm after headroom | Implication |
-|---:|---:|---|
-| 1,000 residues/s | 1.296B | Approximately 5.9M distinct training proteins |
-| 2,000 residues/s | 2.592B | Approximately 11.8M distinct training proteins |
-| 2,550 residues/s | 3.305B | Approximately 15M if the screened pool is large enough |
+**Scale check.** At 23,000 nonpadding residues per second on one GPU and a hypothetical mean crop of 220 residues, 30M proteins would take about 80 raw GPU-hours or 89 GPU-hours with 10% headroom, before segment startup costs. This illustrates the reported AMD trial rate. The actual eligible pool, lengths, hardware, throughput and evaluation costs must be measured. On multiple GPUs divide the aggregate rate by the GPU count to estimate residues per GPU-second.
 
-**Decision rule.** Prepare a candidate token pool across the source shards and exclude external test proteins and close sequence matches. Calibrate on a seeded random sample of 100,000 eligible proteins. For each GPU count and execution mode, compute the residue budget of each arm using measured steady throughput, observed startup overhead per segment, 10% headroom, 400 GPU-hours per arm and any calendar cap with per-segment queue delays. Use the smaller of the two budgets. Both arms share the chosen execution mode and GPU count. Choose the most proteins, breaking ties on projected elapsed calendar time. Walk the same seeded ordering and freeze the longest prefix with total cropped residues at or below that budget. Both arms use that manifest once. Compare the projected hours against the actual Slurm accounting when reporting results.
+**Decision rule.** Prepare a candidate token pool across the source shards and exclude external test proteins and close sequence matches. Calibrate on a seeded random sample of 100,000 eligible proteins. For each GPU count and execution mode, compute the residue budget of each arm using measured steady throughput, observed startup overhead per segment, 10% headroom, 400 GPU-hours per arm and any calendar cap with per-segment queue delays. Use the smaller of the two budgets. Both arms share the chosen execution mode and GPU count. Choose the most proteins, breaking ties on projected elapsed calendar time. Walk the same seeded ordering and freeze the longest prefix with total cropped residues at or below that budget. All launched arms use that manifest once. Compare the projected hours against the actual Slurm accounting when reporting results.
 
 **Evidence for a larger allocation.** Compare validation masked-AA loss on identical held-out positions at matched cumulative training residues. Record initialization, 1%, 2%, and 5% increments through the final complete pass. Use the paired protein bootstrap for pointwise intervals on the difference. Present the final external transfer scores alongside these curves and the actual training GPU-hours from Slurm. Equivalent validation MLM loss alongside better external performance would support a transfer benefit even without a sequence-prediction gain. This pilot compares objectives at one model size and training seed.
 
@@ -99,7 +124,9 @@ Reviewed the complete tracked tree on its only remote branch, commit `be678fea48
 
 ## Verification on UniRef30–AFDB
 
-- Checked the [first production shard](https://huggingface.co/datasets/MichelNivard/uniref30-afdb-3di-cs219-ca/blob/47697325952f7615ca44ac7c692be8c0a0764d61/data/part-000001.parquet) against the pinned manifest. Its 93,259 rows produced 93,128 training candidates, eight validation and ten test proteins after 113 short-chain exclusions. The training pool contained 17,389,085 cropped residues.
+- Version 5 CPU checks covered every arm on two real proteins with the full-size encoder, then one matched pass with small encoders on 64 real proteins (11,630 residues each). The distance arm reproduced its uninterrupted weights after resume. The checks included both native and probe distance tables. The offline Slurm simulation checked the inclusive cutoff, a failed attempt, missing and unfinished jobs, checkpoint consistency, and the 800/120 GPU-hour training and evaluation ceilings. Live Anvil throughput, scheduling and transfer results remain unmeasured.
+- On that two-protein batch at initialization (seed 7, dropout disabled), the norm of the gradient of the raw Å² term at the encoder output was about 19 times the norm of the sum of the other five gradients. The wider audit above was used to choose the fixed divisor.
+- Checked the [first production shard](https://huggingface.co/datasets/MichelNivard/uniref30-afdb-3di-cs219-ca/blob/c64a42115b909f2b8b100c0d8c72cdf97f54c886/data/part-000001.parquet) against the pinned manifest. Its 93,259 rows produced 93,128 training candidates, eight validation and ten test proteins after 113 short-chain exclusions. The training pool contained 17,389,085 cropped residues.
 - **How much can residue identity explain?** As a diagnostic on this shard, we reserved 10,000 of the 93,128 training candidates using `np.random.default_rng(7).choice(93128, 10000, replace=False)`. On the remaining candidates we fit the modal label for each amino acid. On the reserved subset, averaging accuracy per protein gave **69.3% for CS219** and **32.8% for 3Di**. A single global majority state gave 6.8% and 29.8% respectively. These are first-shard lookups. Each production probe gets a new baseline fitted on the actual frozen training cohort.
 - Checked full-size CPU forward/backward passes on two real proteins. The initial MLM losses agreed. There were 160 CS219 and 156 defined 3Di targets. A CS219-only backward pass in the gradient fixture reached the shared encoder and CS219 projection, leaving the other classifiers without gradients.
 - A small CPU encoder completed one matched pass per arm on 64 real rows (11,630 residues). The resumed joint model reproduced uninterrupted weights bit for bit. Ran fixed-mask validation, both fresh residue probes, the contact probe, paired comparisons and the validation plot. These are software checks. Production throughput and biological performance require the Anvil run.

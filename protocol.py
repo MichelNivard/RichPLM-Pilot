@@ -3,8 +3,16 @@
 # v1: legacy distance loss. v2: equal-weight distances, masked 3Di.
 # v3: equal-weight distances, 3Di at every labeled residue.
 # v4: add independent dense CS219 supervision to the joint arm.
-LOSS_VERSION = 4
+# v5: uncapped geometry and a third, linear long-range loss.
+LOSS_VERSION = 5
+# Fixed before training from the encoder-output gradient audit in EXPERIMENT.md.
+# Coordinates, predictions and raw metrics stay in Å. Only the loss is scaled.
+LINEAR_MSE_SCALE = 1.0 / (16.0**2)
 CS219_STATES = 219
+PRIMARY = ("mlm", "joint")
+OPTIONAL = ("distance", "tokens")
+GEOMETRY = ("joint", "distance")
+TOKEN_HEADS = ("joint", "tokens", "3di")
 
 
 def pack_loss_version(manifest):

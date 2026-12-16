@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from fetch import sha256
+from protocol import OPTIONAL
 
 
 def read_records(catalog, tasks):
@@ -13,11 +14,27 @@ def read_records(catalog, tasks):
         return [r for r in csv.DictReader(f, delimiter="\t") if r["task"] in tasks]
 
 
+def named_metrics(value, arm):
+    """Use the actual comparator name in saved tables and JSON."""
+    if isinstance(value, list):
+        return [named_metrics(item, arm) for item in value]
+    if isinstance(value, dict):
+        return {
+            (arm + k[5:] if k == "joint" or k.startswith("joint_") else k): named_metrics(v, arm)
+            for k, v in value.items()
+        }
+    return value
+
+
 def paired_results(task, left_dir, right_dir):
     pair = [json.loads((d / "results.json").read_text()) for d in (left_dir, right_dir)]
     A, B = pair
-    if [x["arm"] for x in pair] != ["mlm", "joint"] or any(x["task"] != task for x in pair):
-        raise ValueError("expected matching MLM and joint tasks")
+    if (
+        A["arm"] != "mlm"
+        or B["arm"] not in ("joint",) + OPTIONAL
+        or any(x["task"] != task for x in pair)
+    ):
+        raise ValueError("expected matched MLM and auxiliary tasks")
     for key in (
         "catalog",
         "training_stream",
@@ -64,7 +81,8 @@ def main():
     c.add_argument("right", type=Path)
     a = p.parse_args()
     if a.command == "compare":
-        _, result = paired_results(a.task, a.left, a.right)
+        pair, result = paired_results(a.task, a.left, a.right)
+        result = named_metrics(result, pair[1]["arm"])
         print(json.dumps(result, indent=2, allow_nan=False))
         return
     catalog_hash = sha256(a.catalog / "manifest.json")
@@ -116,6 +134,8 @@ def main():
         checkpoint=sha256(a.checkpoint),
         baseline=sha256(a.baseline) if a.task == "ec" else None,
     )
+    if sig.get("loss_version", 1) >= 5:
+        signature["training_stream"]["loss_version"] = sig["loss_version"]
     a.out.mkdir(parents=True, exist_ok=True)
     import fcntl
 

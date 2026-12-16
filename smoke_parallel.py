@@ -46,8 +46,8 @@ def check_gradients():
         loss, reference = step_loss(model, batch, "joint", 7, 0, 64)
         assert reference["3di_labels"].item() == valid.sum().item()
         assert reference["cs219_labels"] == (cs != -100).sum()
-        terms = ("mlm", "3di", "cs219", "distance_global", "distance_long")
-        torch.testing.assert_close(loss, sum(reference[k] for k in terms) / 5)
+        terms = ("mlm", "3di", "cs219", "distance_global", "distance_long", "distance_long_linear")
+        torch.testing.assert_close(loss, sum(reference[k] for k in terms) / 6)
         _, legacy = step_loss(model, batch, "joint", 7, 0, 64, loss_version=2)
         assert 0 < legacy["3di_labels"] < reference["3di_labels"]
         # Changing a visible residue's structural label cannot change any encoder input or AA loss.
@@ -68,7 +68,7 @@ def check_gradients():
         alt_cs[i, j] = (alt_cs[i, j] + 1) % 219
         _, updated = step_loss(model, (*batch[:4], alt_cs), "joint", 7, 0, 64)
         assert reference["cs219"] != updated["cs219"]
-        for key in ("mlm", "3di", "distance_global", "distance_long"):
+        for key in ("mlm", "3di", "distance_global", "distance_long", "distance_long_linear"):
             torch.testing.assert_close(reference[key], updated[key])
         _, control = step_loss(model, batch, "mlm", 7, 0, 64)
         assert set(control) == {"mlm", "total_loss"}

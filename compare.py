@@ -25,11 +25,14 @@ def main():
         raise ValueError("unmatched distance objective for frozen probes")
     if base.get("training_stream") != joint.get("training_stream"):
         raise ValueError("unmatched training stream")
+    for key in ("training_loss_version", "mask_hash"):
+        if base.get(key) != joint.get(key):
+            raise ValueError(f"unmatched {key}")
     for key in ("seed", "split", "pack", "geom", "train_position", "probe_steps"):
         if base[key] != joint[key]:
             raise ValueError(f"unmatched {key}")
     if base["arm"] != "mlm" or joint["arm"] == "mlm":
-        raise ValueError("specify baseline then structural arm")
+        raise ValueError("specify baseline then comparison arm")
     _, residues, _, _, proteins = base["train_position"]
     print(
         json.dumps(
@@ -65,7 +68,7 @@ def main():
             json.dumps(
                 dict(
                     metric="masked_nll" if metric == "nll_sum" else metric,
-                    joint_minus_mlm=diff.sum() / weight.sum(),
+                    **{joint["arm"] + "_minus_mlm": diff.sum() / weight.sum()},
                     n=len(diff),
                     ci95=np.quantile(estimates, [0.025, 0.975]).tolist(),
                 )

@@ -269,7 +269,7 @@ def main():
                 )
         run("external", "sequence-baseline", catalog, root / "ec.json", "--threads", 1)
         count = json.loads((cal / "manifest.json").read_text())["splits"]["train"]["tokens"]
-        for arm in ("mlm", "joint"):
+        for arm in ("mlm", "joint", "distance", "tokens"):
             run(
                 "train",
                 cal,
@@ -314,16 +314,23 @@ def main():
         # Exercise the end-user report on the final models and all four external tasks.
         runs = root / "runs"
         (runs / "train").mkdir(parents=True)
-        for i, arm in enumerate(("mlm", "joint")):
+        for i, arm in enumerate(("mlm", "joint", "distance", "tokens")):
             (runs / "train" / arm).symlink_to(root / arm, target_is_directory=True)
             (root / arm / "submissions.tsv").write_text(f"{i + 1}\t2\t60\n")
         (runs / "external").symlink_to(root, target_is_directory=True)
         acct = root / "accounting.psv"
         acct.write_text(
-            "JobIDRaw|ElapsedRaw|AllocTRES|State\n1|1800|gres/gpu=2|COMPLETED\n2|2700|gres/gpu:h100=2|COMPLETED\n"
+            "JobIDRaw|ElapsedRaw|AllocTRES|State\n1|1800|gres/gpu=2|COMPLETED\n2|2700|gres/gpu:h100=2|COMPLETED\n3|1800|gres/gpu=2|COMPLETED\n4|1800|gres/gpu=2|COMPLETED\n"
         )
         run("allocation_report", runs, "--curves-only")
         run("allocation_report", runs, "--sacct-file", acct)
+        for arm in ("distance", "tokens"):
+            run("allocation_report", runs, "--arm", arm, "--sacct-file", acct)
+            extra = runs / ("allocation-report-" + arm)
+            for name in ("validation_loss.csv", "external_results.csv"):
+                with (extra / name).open() as f:
+                    assert arm + "_minus_mlm" in csv.DictReader(f).fieldnames
+            assert arm in json.loads((extra / "dms_paired.json").read_text())["full"]
         bundle = runs / "allocation-report"
         assert (bundle / "validation_loss.pdf").stat().st_size > 1000
         assert (bundle / "validation_loss.png").read_bytes()[:4] == b"\x89PNG"

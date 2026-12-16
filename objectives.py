@@ -6,7 +6,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from protocol import LOSS_VERSION
+from protocol import GEOMETRY, LINEAR_MSE_SCALE, LOSS_VERSION, OPTIONAL, PRIMARY, TOKEN_HEADS
 
 LONG_RANGE = 24
 
@@ -40,7 +40,7 @@ def pair_indices(length, count, generator):
     )
 
 
-def sampled_errors(model, hidden, xyz, valid, count, generator, *, legacy=False):
+def sampled_predictions(model, hidden, xyz, valid, count, generator, *, legacy=False):
     length = valid.sum(1)
     if legacy:
         i, j = pair_indices(length, count, generator)
@@ -61,14 +61,15 @@ def sampled_errors(model, hidden, xyz, valid, count, generator, *, legacy=False)
     )
     ci, cj = xyz[row, i].float(), xyz[row, j].float()
     use = (j > i) & torch.isfinite(ci).all(-1) & torch.isfinite(cj).all(-1)
-    target = torch.log1p(
-        torch.linalg.vector_norm(torch.nan_to_num(ci) - torch.nan_to_num(cj), dim=-1).clamp(max=64)
-    )
-    return (scores - target).square(), use, j - i
+    target = torch.linalg.vector_norm(torch.nan_to_num(ci) - torch.nan_to_num(cj), dim=-1)
+    return scores, target, use, j - i
 
 
 def sampled_distance(model, hidden, xyz, valid, count, generator):
-    errors, use, _ = sampled_errors(model, hidden, xyz, valid, count, generator, legacy=True)
+    scores, target, use, _ = sampled_predictions(
+        model, hidden, xyz, valid, count, generator, legacy=True
+    )
+    errors, _ = pair_errors(scores, target, 1)
     return (errors * use).sum() / use.sum().clamp_min(1), use.sum()
 
 
@@ -80,20 +81,43 @@ def distance_scores(model, hidden, separation):
     return symmetric + model.distance_relpos_bias(separation).squeeze(-1).float()
 
 
-def full_errors(model, hidden, xyz, valid):
+def full_predictions(model, hidden, xyz, valid):
     confident = valid & torch.isfinite(xyz).all(-1)
     rows = torch.where(confident.sum(1) >= 2)[0]
     if rows.numel() == 0:
-        return hidden.new_empty((0, 0), dtype=torch.float32), valid[:0, :0], rows
+        empty = hidden.new_empty((0, 0, 0), dtype=torch.float32)
+        return empty, empty, empty.bool(), rows
     confident = confident[rows]
     coords = torch.where(confident[..., None], xyz[rows].float(), 0.0)
     pos = torch.arange(coords.shape[1], device=coords.device)
     separation = (pos[:, None] - pos).abs()
     scores = distance_scores(model, hidden[rows], separation)
     with torch.autocast(coords.device.type, enabled=False):
-        target = torch.cdist(coords, coords).clamp_max_(64).log1p_()
+        target = torch.cdist(coords, coords)
     use = (pos[:, None] < pos) & confident[:, :, None] & confident[:, None, :]
-    return (scores - target).square(), use, separation
+    return scores, target, use, separation
+
+
+def distance_angstrom(scores):
+    # One unbounded positive distance for all three losses. Avoid exp overflow
+    # when early, untrained bilinear scores are large.
+    # Set the head scale to 10 Å per unit of softplus output.
+    return 10.0 * F.softplus(scores.float())
+
+
+def pair_errors(scores, target, version, *, linear=True):
+    if version < 5:  # Historical heads predicted log-distance directly.
+        return (scores - target.clamp_max(64).log1p()).square(), None
+    predicted = distance_angstrom(scores)
+    log_error = (predicted.log1p() - target.log1p()).square()
+    # Raw squared error in Å², with no scaling or clipping.
+    return log_error, (predicted - target).square() if linear else None
+
+
+def full_errors(model, hidden, xyz, valid, loss_version=LOSS_VERSION):
+    scores, target, use, separation = full_predictions(model, hidden, xyz, valid)
+    errors, _ = pair_errors(scores, target, loss_version, linear=False)
+    return errors, use, separation
 
 
 def protein_mean(errors, eligible):
@@ -104,8 +128,8 @@ def protein_mean(errors, eligible):
     return means.sum() / (counts > 0).sum().clamp_min(1), counts.sum()
 
 
-def full_distance(model, hidden, xyz, valid):
-    errors, use, _ = full_errors(model, hidden, xyz, valid)
+def full_distance(model, hidden, xyz, valid, loss_version=LOSS_VERSION):
+    errors, use, _ = full_errors(model, hidden, xyz, valid, loss_version)
     return protein_mean(errors, use)
 
 
@@ -120,10 +144,17 @@ def step_loss(
     loss_version=LOSS_VERSION,
     shard=None,
 ):
-    use_cs219 = arm == "joint" and loss_version >= 4
+    if arm not in PRIMARY + OPTIONAL + ("3di",) or (arm in OPTIONAL and loss_version < 5):
+        raise ValueError("arm incompatible with the requested loss version")
+    geometry = arm in GEOMETRY
+    use_cs219 = arm in ("joint", "tokens") and loss_version >= 4
     if use_cs219 and (len(batch) != 5 or batch[4] is None):
-        raise ValueError("the joint v4 objective requires aligned CS219 targets")
+        raise ValueError("missing aligned CS219 targets")
     aa, valid, ss, xyz = batch[:4]
+    if geometry and xyz is None:
+        raise ValueError("missing coordinate track")
+    if arm in TOKEN_HEADS and ss is None:
+        raise ValueError("missing aligned 3Di targets")
     cs = batch[4] if use_cs219 else None
     gen = torch.Generator(device=aa.device).manual_seed(seed + step)
     inputs, selected = corrupt(aa, valid, gen)
@@ -151,7 +182,7 @@ def step_loss(
                 cs = torch.full_like(cs, -100)
             if xyz is not None:
                 xyz = torch.full_like(xyz, torch.nan)
-    structural = arm != "mlm"
+    structural = arm in TOKEN_HEADS
     heads = {"3di"} if structural else set()
     if use_cs219:
         heads.add("cs219")
@@ -159,7 +190,7 @@ def step_loss(
         inputs,
         valid,
         objectives=heads,
-        return_hidden=arm == "joint",
+        return_hidden=geometry,
     )
 
     weights = {}
@@ -179,26 +210,36 @@ def step_loss(
     if use_cs219:
         losses["cs219"] = label_ce(output["cs219_logits"], cs, valid, "cs219")
         counts["cs219_labels"] = weights["cs219"]
-    if arm == "joint":
+    if geometry:
         h = output["hidden"]
         if loss_version == 1:
             if distance_mode == "full":
-                losses["distance"], counts["eligible_pairs"] = full_distance(model, h, xyz, valid)
+                losses["distance"], counts["eligible_pairs"] = full_distance(
+                    model, h, xyz, valid, 1
+                )
             else:
                 losses["distance"], counts["eligible_pairs"] = sampled_distance(
                     model, h, xyz, valid, pairs, gen
                 )
         else:
             if distance_mode == "full":
-                errors, use, separation = full_errors(model, h, xyz, valid)
+                scores, target, use, separation = full_predictions(model, h, xyz, valid)
             else:
-                errors, use, separation = sampled_errors(model, h, xyz, valid, pairs, gen)
+                scores, target, use, separation = sampled_predictions(
+                    model, h, xyz, valid, pairs, gen
+                )
+            errors, linear = pair_errors(scores, target, loss_version)
             losses["distance_global"], counts["eligible_pairs"] = protein_mean(errors, use)
             distant = use & (separation >= LONG_RANGE)
             losses["distance_long"], counts["eligible_long_pairs"] = protein_mean(errors, distant)
+            if linear is not None:
+                raw_mse, _ = protein_mean(linear, distant)
+                losses["distance_long_linear"] = raw_mse * LINEAR_MSE_SCALE
             if shard is not None:
                 weights["distance_global"] = use.flatten(1).any(1).sum()
                 weights["distance_long"] = distant.flatten(1).any(1).sum()
+                if linear is not None:
+                    weights["distance_long_linear"] = weights["distance_long"]
     if shard is not None:
         # DDP averages gradients across ranks. Normalize by global label counts
         # (or eligible protein counts for distance), even for a sparse tail batch.

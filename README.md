@@ -1,6 +1,6 @@
 # RichPLM Pilot
 
-Can a protein language model learn more from the same sequences if we give it evolutionary and structural supervision from its first update? We train two 114M-parameter encoders from the same initialization. Both receive only amino acids and learn to recover the same masked residues. The joint model also predicts an evolutionary state, a structural state and Cα distances. At inference, both models need only a sequence.
+Can a protein language model learn more from the same sequences if we give it evolutionary and structural supervision from its first update? Our primary comparison trains two 114M-parameter encoders from the same initialization. Both receive only amino acids and learn to recover the same masked residues. The joint model also predicts an evolutionary state, a structural state and Cα distances. Every model needs only a sequence at inference. If the main runs finish cheaply enough, we train two additional controls to separate the effects of the distance and token objectives.
 
 ## Why pilot evolutionary supervision with CS219?
 
@@ -10,29 +10,42 @@ Imagine two positions occupied by leucine. Across homologues, one position may a
 
 **Why a separate head?** CS219 discards differences between profile columns assigned to the same state. The model predicts that state directly from each encoder representation, exactly as it predicts 3Di. The 20-way MLM, 20-way 3Di and 219-way CS219 classifiers have separate weights. CS219 gradients train the shared encoder and their own classifier. The MLM head remains free to fit the observed amino acids. Encoder updates can still influence all three predictions.
 
-**What would justify the full run?** The pilot gives preliminary evidence about how well a model trained with compressed profile-column supervision can learn from a fixed sequence corpus. We compare validation MLM loss, held-out probes and external transfer. The two arms estimate the combined effect of structure and evolution. To measure CS219's incremental value, the full experiment should hold the structural objectives fixed and compare three conditions — no evolutionary target, CS219, and full MSA-derived position-specific scoring matrix (PSSM) columns. Full profiles retain the relative preferences for individual amino acids within each state.
+**What would justify the full run?** The pilot gives preliminary evidence about how well a model trained with compressed profile-column supervision can learn from a fixed sequence corpus. We compare validation MLM loss, held-out probes and external transfer. The two primary arms estimate the combined effect of structure and evolution. To measure CS219's incremental value, the full experiment should hold the structural objectives fixed and compare three conditions — no evolutionary target, CS219, and full MSA-derived position-specific scoring matrix (PSSM) columns. Full profiles retain the relative preferences for individual amino acids within each state.
 
 ## Matched experiment
 
-Each joint update averages five losses with **20% weight each**. The sequence-only control uses MLM alone.
+All arms learn masked amino acids. The optional arms test the distance objectives and the two token objectives separately. Each update averages the active terms with equal coefficients. Every term is active from the first update of its arm.
 
-| Loss | Eligible targets |
-|---|---|
-| Masked amino acid | 15% of residues selected for standard mask/random/keep corruption |
-| 3Di | Cross-entropy at every defined Foldseek state, 0–19 |
-| CS219 | Cross-entropy at every defined HH-suite state, 0–218 |
-| Global distance | Every confident Cα pair with i < j |
-| Long-range distance | The same predicted map restricted to pairs at least 24 residues apart |
+| Arm | Active terms | Weight per term | Launch condition |
+|---|---|---:|---|
+| `mlm` | MLM | 1 | Primary |
+| `joint` | MLM, 3Di, CS219 and all three distance losses | 1/6 | Primary |
+| `distance` | MLM and all three distance losses | 1/4 | Both primary runs finish in ≤200 GPU-hours **each** |
+| `tokens` | MLM, 3Di and CS219 | 1/3 | All three earlier runs finish in ≤200 GPU-hours **each** |
+
+MLM selects 15% of positions for mask/random/keep corruption. The 3Di and CS219 heads predict all defined states. The distance head predicts a single symmetric Cα map per crop. Version 5 removes the 64 Å cap from both log losses and adds a scaled squared error on the original Å distances.
+
+| Distance term | Squared error | Eligible pairs |
+|---|---|---|
+| `distance_global` | (log(1 + predicted Å) − log(1 + true Å))² | Every confident pair with i < j |
+| `distance_long` | Same log error | Sequence separation ≥24 |
+| `distance_long_linear` | (predicted Å − true Å)² / 256 | Sequence separation ≥24 |
+
+All three terms reuse the same target and prediction. They average within a crop and then over eligible crops. A 16 Å miss contributes 1 to the linear loss, a 32 Å miss contributes 4, and an 80 Å miss contributes 25. Large errors keep growing without a cutoff.
+
+**Why divide by 256?** On eight real batches at initialization, the raw Å² gradient at the encoder output was about 252 times the typical individual gradient across the other five losses (median of within-batch ratios). Dividing by 16² put that ratio near 1. We freeze the same divisor for `joint` and `distance`. It adds one scalar multiplication and requires no extra backward pass during training. The logs show both `distance_long_mse_A2` (raw) and `distance_long_linear` (scaled). The balance can shift during training. Check validation MLM and the close-pair bias in step 5. [Gradient audit](EXPERIMENT.md#choosing-the-linear-loss-scale)
 
 One corrupted sequence serves every objective. Both auxiliary classifiers see the same hidden states, including positions where the amino acid remains visible. Their targets enter only the loss. Padding, undefined 3Di (20) and CS219 ANY (219) are ignored independently. State zero is valid in both alphabets. The pLDDT cutoff affects only geometry. Each head normalizes by its own eligible targets across workers.
 
-**The same backbone in both arms.** Both instantiate the same 16-layer, 768-wide bidirectional Transformer, including all heads. Each layer has 12 full attention heads and a 3,072-wide feed-forward network, with pre-layer normalization, learned positions and a single residual stream. The control activates only the amino-acid classifier. The joint arm activates all objectives from the first update.
+**The same backbone in every arm.** All runs instantiate the same 16-layer, 768-wide bidirectional Transformer, including all heads. Each layer has 12 full attention heads and a 3,072-wide feed-forward network, with pre-layer normalization, learned positions and a single residual stream. The control activates only the amino-acid classifier. The joint arm activates all objectives from the first update.
 
-Both arms make one pass over the same frozen training proteins, crops, batches and amino-acid masks. Slurm time limits govern checkpointing. The two jobs may use different GPU-hours. Of 1,000 H100-hours, 400 are available per arm and 200 cover calibration, evaluation and recovery. Step 7 produces the validation MLM curves, paired external benchmarks and optional GPU-hour table. [Experiment design and original repo review](EXPERIMENT.md)
+All arms make one pass over the same frozen training proteins, crops, batches and amino-acid masks. Slurm time limits govern checkpointing. Of 1,000 H100-hours, 20 cover calibration, up to 800 cover training across all arms, 120 cover evaluation and 60 remain for recovery. Step 7 produces the validation MLM curves, paired external benchmarks and optional GPU-hour table. [Experiment design and original repo review](EXPERIMENT.md)
+
+**Upgrading from v4.** Keep existing runs in their original directories. Resuming a v4 checkpoint preserves its old capped distances. To use v5, recalibrate, freeze a new production cohort and start every arm from scratch. You can reuse a verified Parquet cache.
 
 ## 1. Prepare the external tests and candidate pool on CPU
 
-Use Python 3.12, curl, a recent MMseqs2 on PATH and local SSD or shared scratch. The pinned [build manifest](https://huggingface.co/datasets/MichelNivard/uniref30-afdb-3di-cs219-ca/blob/47697325952f7615ca44ac7c692be8c0a0764d61/build/manifest.json) lists 9,665,890 verified rows in 109 shards (34.2 GB). Allow another 9 bytes per retained residue for each packed copy, plus indexes, full-length FASTA and MMseqs2 scratch. The dataset already includes both labels, coordinates and confidence.
+Use Python 3.12, curl, a recent MMseqs2 on PATH and local SSD or shared scratch. The pinned [build manifest](https://huggingface.co/datasets/MichelNivard/uniref30-afdb-3di-cs219-ca/blob/c64a42115b909f2b8b100c0d8c72cdf97f54c886/build/manifest.json) lists 13,907,411 published rows in 157 verified shards (49.5 GB). Allow another 9 bytes per retained residue for each packed copy, plus indexes, full-length FASTA and MMseqs2 scratch. The dataset already includes both labels, coordinates and confidence.
 
 ```bash
 git clone https://github.com/MichelNivard/RichPLM-Pilot.git
@@ -42,13 +55,13 @@ source .venv-prep/bin/activate
 python -m pip install -r requirements-prep.txt -r requirements-external.txt
 mmseqs version
 
-revision=47697325952f7615ca44ac7c692be8c0a0764d61
-work=$PWD/work/$revision
+revision=c64a42115b909f2b8b100c0d8c72cdf97f54c886
+work=$PWD/work/$revision-v5
 catalog=$work/benchmarks
 pool=$work/pool
 screen=$work/screen
 cal=$work/calibration-pack
-runs=$PWD/runs/$revision
+runs=$PWD/runs/$revision-v5
 mkdir -p "$runs"
 python benchmarks.py "$work/downloads" "$catalog"
 python uniref.py "$PWD/work/parquet" "$pool" --revision "$revision"
@@ -56,7 +69,7 @@ python screen.py "$pool" "$catalog" "$screen" --threads 8
 python external.py sequence-baseline "$catalog" "$runs/ec-sequence.json" --threads 8
 ```
 
-**While the upload continues**, use one 40-character dataset commit for the entire experiment. The loader reads only verified shards listed by that commit, checks their SHA-256 and row counts, and ignores audit tables and pending uploads. Rerun an interrupted preparation command to reuse cached downloads. To include a later upload, change `revision` before setting the paths and repeat from step 1 with fresh outputs. For a small wiring check use `--max-shards 1` and a separate pool path.
+**To use a larger upload**, use one 40-character dataset commit for the entire experiment. The loader reads only verified shards listed by that commit, checks their SHA-256 and row counts, and ignores audit tables and pending uploads. Rerun an interrupted preparation command to reuse cached downloads. To include a later upload, change `revision` before setting the paths and repeat from step 1 with fresh outputs. There is no 15M ceiling. The maximum is the entire eligible, screened training split available at that revision. For a small wiring check use `--max-shards 1` and a separate pool path.
 
 The source publishes a single collection. We deduplicate full sequences, exclude noncanonical chains and chains shorter than 30, and assign validation and test by stable full-sequence hash (about one in 10,000 each). Every track uses the same deterministic crop up to 512 residues. The external screen uses full chains. It excludes exact matches and MMseqs2 hits with ≥30% identity covering ≥80% of both chains against all four external test panels. Short shared domains can escape this screen.
 
@@ -86,7 +99,7 @@ squeue -u "$USER"
 
 **Training uses native PyTorch.** Both arms use BF16 autocast on CUDA, fused AdamW, length buckets to limit padding, and DistributedDataParallel with NCCL on multi-GPU jobs. The `-compiled` option applies [`torch.compile`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html) with TorchInductor to the shared encoder during training. The classifiers, distance losses, distributed reductions, validation and external evaluation stay in eager mode. Both paths save standard PyTorch weights.
 
-**Test compilation within 20 H100-hours.** The command above compares eager and compiled execution at 1, 2 and 4 H100s for each arm. These are short trials. Only two production models train, both from scratch. Each trial uses the same calibration sample and 8,192 padded tokens per global batch. The last five minutes of each reservation are for checkpointing.
+**Test compilation within 20 H100-hours.** The command above compares eager and compiled execution at 1, 2 and 4 H100s for each arm. These are short trials. Only the two primary arms enter calibration. Optional arms inherit the selected layout. Each trial uses the same calibration sample and 8,192 padded tokens per global batch. The last five minutes of each reservation are for checkpointing.
 
 | GPUs per job | Minutes per job | Jobs across modes and arms | GPU-minutes |
 |---:|---:|---:|---:|
@@ -98,7 +111,7 @@ Choose the layouts **before** submitting. Without `LAYOUTS`, the launcher retain
 
 Compilation takes time and a new batch shape can trigger another compilation. The planner records steady nonpadding residues per second for each arm. It estimates overhead as elapsed time minus the time those residues would take at steady speed, floored at zero. It reserves that overhead for each production segment in case the next node has a cold cache. The existing 10% margin covers further variability. Keep the same PyTorch and CUDA environment for calibration and production.
 
-The planner requires completed, matched trials for the requested layouts, snapshot and five-term objective. If compilation fails on the cluster, you can still use a completed eager pair without spending more GPU-hours. In step 4, pass `--calibration "$runs/calibrate/gpu-1"` to select the single-GPU eager results alone, or point to another completed pair.
+The planner requires completed, matched trials for the requested layouts, snapshot and six-term joint objective. If compilation fails on the cluster, you can still use a completed eager pair without spending more GPU-hours. In step 4, pass `--calibration "$runs/calibrate/gpu-1"` to select the single-GPU eager results alone, or point to another completed pair.
 
 **Anvil wall time and billing.** The `ai` partition offers up to 48 hours per job on shared nodes containing four 80 GB H100s each. One H100 is a valid request. The launcher reserves six CPU cores and 48 GB host memory per GPU. Both arms are independent and can run concurrently. At the full 400 GPU-hours **per arm**, their overlapping training times would be:
 
@@ -135,9 +148,9 @@ print("Actual coordinate coverage", geo["coverage"])
 PYCODE
 ```
 
-By default the planner selects the layout that fits the most distinct proteins under 400 GPU-hours per arm. If two layouts cover the same corpus it chooses the shorter projected calendar time. For each combination of GPU count and execution mode, the arm with the smaller usable residue budget sets the limit. It walks the same random order and sums actual cropped lengths. Both arms then read the same frozen manifest once. The manifest includes protein and residue counts, row hashes, the chosen GPU count, the `settings.compile` flag and the wall time and GPU-hours for every alternative.
+By default the planner selects the layout that fits the most distinct proteins under 400 GPU-hours per arm. If two layouts cover the same corpus it chooses the shorter projected calendar time. For each combination of GPU count and execution mode, the arm with the smaller usable residue budget sets the limit. It walks the same random order and sums actual cropped lengths. Every arm then reads the same frozen manifest once. The manifest includes protein and residue counts, row hashes, the chosen GPU count, the `settings.compile` flag and the wall time and GPU-hours for every alternative.
 
-**If you have a deadline**, use this command *in place of* the first `cohort.py` production command above. The example allows 14 calendar days from training submission and assumes 12 hours in queue before each segment on the critical path. Substitute estimates from your allocation. Calibration, CPU staging and downstream evaluation take additional time. The assumed wait is a scenario input. Slurm controls the actual start times.
+**If you have a deadline**, use this command *in place of* the first `cohort.py` production command above. The example allows 14 calendar days from training submission and assumes 12 hours in queue before each segment on the critical path. Substitute estimates from your allocation. Calibration, CPU staging, optional runs and downstream evaluation take additional time. The assumed wait is a scenario input. Slurm controls the actual start times.
 
 ```bash
 python cohort.py "$pool" "$screen" "$pack" --calibration "$runs/calibrate" \
@@ -151,21 +164,21 @@ The planner accounts for each queue entry and can reduce the cohort equally for 
 ```bash
 server=USER@CLUSTER
 project=/path/to/shared/RichPLM-Pilot
-ssh "$server" "mkdir -p '$project/work/$revision' '$project/runs/$revision'"
+ssh "$server" "mkdir -p '$project/work/$revision-v5' '$project/runs/$revision-v5'"
 git archive HEAD | ssh "$server" "tar -x -C '$project'"
-rsync -a --partial --exclude=identity.sqlite "$cal" "$server:$project/work/$revision/"
+rsync -a --partial --exclude=identity.sqlite "$cal" "$server:$project/work/$revision-v5/"
 # After calibration on the server:
-rsync -a --include='*/' --include=layouts.txt --include=calibration.json --include=steps.jsonl --exclude='*' "$server:$project/runs/$revision/calibrate/" "$runs/calibrate/"
+rsync -a --include='*/' --include=layouts.txt --include=calibration.json --include=steps.jsonl --exclude='*' "$server:$project/runs/$revision-v5/calibrate/" "$runs/calibrate/"
 # After step 4 on the workstation:
-rsync -a --partial --exclude=identity.sqlite "$pack" "$catalog" "$server:$project/work/$revision/"
-rsync -a "$runs/ec-sequence.json" "$server:$project/runs/$revision/"
+rsync -a --partial --exclude=identity.sqlite "$pack" "$catalog" "$server:$project/work/$revision-v5/"
+rsync -a "$runs/ec-sequence.json" "$server:$project/runs/$revision-v5/"
 ```
 
 In a new server shell, set the same `revision` and Slurm `account` as above, then restore the paths from the project root.
 
 ```bash
-work=$PWD/work/$revision
-runs=$PWD/runs/$revision
+work=$PWD/work/$revision-v5
+runs=$PWD/runs/$revision-v5
 catalog=$work/benchmarks
 cal=$work/calibration-pack
 calgeo=$cal/geometry
@@ -179,17 +192,37 @@ geo=$pack/geometry
 source .venv/bin/activate
 export PADDED_TOKENS=8192 DISTANCE_MODE=full TRAIN_PASSES=1
 bash submit.sh train "$account" "$pack" "$geo" "$runs"
-# Once both final checkpoints exist:
-bash submit.sh valid "$account" "$pack" "$geo" "$runs"
-# After both validation jobs finish:
-python compare.py "$runs/valid/mlm" "$runs/valid/joint"
-# Once the analysis is fixed:
-bash submit.sh test "$account" "$pack" "$geo" "$runs"
-# After both test jobs finish:
-python compare.py "$runs/test/mlm" "$runs/test/joint"
+# Optional. Keep this foreground monitor running in a persistent shell.
+bash submit.sh follow "$account" "$pack" "$geo" "$runs"
 ```
 
-The launcher submits separate checkpoint chains for the two arms. Within an arm, each segment depends on successful completion of the preceding segment. It checkpoints five minutes before the requested limit and resumes at the next minibatch. The final reservation is shortened to keep the sum within the GPU-hour ceiling. Jobs exit when `final.pt` is present. Both comparisons check the final training position against the matched arm. Compare these counts with the production manifest before interpreting performance.
+`train` submits the primary pair. `follow` checks Slurm every five minutes from the submission host and requests no GPU while waiting. Run it once after submission to enable both conditional arms. If the shell disconnects, restart `follow`. For a single decision, use `bash submit.sh extend "$account" "$pack" "$geo" "$runs"` after the primary pair and again after `distance`.
+
+The monitor waits for the registered jobs to settle, verifies the final checkpoints against the production manifest, and sums elapsed seconds × allocated GPUs from `sacct`, including failed attempts recorded in the ledgers. For example, 50 hours on four GPUs counts as 200 GPU-hours. A missing accounting row blocks submission. Resolve failed or incomplete runs before restarting the monitor. The decision records are saved in `$runs/accounting-*.psv`. Training can spend at most 400 GPU-hours each on the two primary arms. If both finish within 200 each, `distance` can use up to 400. If it also finishes within 200, `tokens` can use up to 200. A slower run never triggers a shorter training pass for another arm.
+
+Once the selected training chains have finished, submit each evaluation stage once. The launcher includes every completed optional arm.
+
+```bash
+bash submit.sh valid "$account" "$pack" "$geo" "$runs"
+# After validation completes
+for arm in joint distance tokens; do
+    if [[ -f "$runs/train/$arm/final.pt" ]]; then
+        python compare.py "$runs/valid/mlm" "$runs/valid/$arm"
+    fi
+done
+# Once the analysis is fixed
+bash submit.sh test "$account" "$pack" "$geo" "$runs"
+# After the test jobs finish
+for arm in joint distance tokens; do
+    if [[ -f "$runs/train/$arm/final.pt" ]]; then
+        python compare.py "$runs/test/mlm" "$runs/test/$arm"
+    fi
+done
+```
+
+**Check for shrinkage.** Open `$runs/valid/joint/distance_calibration.csv`. For confident pairs at sequence separation ≥24, compare `true_mean_A`, `predicted_mean_A`, `bias_A`, MAE and RMSE in Å. Positive bias below 8 Å means close pairs are predicted too far apart. Negative bias above 64 Å means distant pairs are predicted too close. The 64 Å boundary is only a reporting bin. Use `trained` for the native head of `joint` and `distance`, and `probe` for an identical fresh frozen-encoder probe across all arms. These diagnostics pool pairs and give longer chains more weight. The training loss averages by protein.
+
+Each arm has a separate checkpoint chain. Within an arm, each segment depends on successful completion of the preceding segment. It checkpoints five minutes before the requested limit and resumes at the next minibatch. The final reservation is shortened to keep the sum within the GPU-hour ceiling. Jobs exit when `final.pt` is present. Each comparison checks the final training position against MLM. Compare these counts with the production manifest before interpreting performance.
 
 On two or four GPUs, PyTorch distributes complete proteins from one logical minibatch across processes on one node. Each optimizer step uses the original global batch, mask and learning-rate schedule. The gradients for each loss use its global count of labeled residues or eligible proteins. Checkpoints include every rank's random-number state. Internal and external evaluation jobs each request one GPU.
 
@@ -201,12 +234,12 @@ The allocation curves compare only validation MLM loss.
 
 ## 6. Run external validation
 
-With both final checkpoints and the CPU sequence baseline in place, submit the eight arm/task combinations from the project root. Each requests up to eight hours. At most two run concurrently. All four tasks fit within the 120-hour evaluation envelope at the initial requested wall times, including the four eight-hour internal validation/test reservations. Use site accounting before resubmitting interrupted tasks.
+With training complete and the CPU sequence baseline in place, run the following from the project root. Each arm gets two internal jobs and four external tasks. The primary pair gets eight hours per job (96 GPU-hours together). Each completed optional arm gets two hours per job (12 GPU-hours each). Each external array runs up to two tasks concurrently. These are reservation limits. Check actual time and remaining budget before retrying a timed-out task.
 
 ```bash
-export CATALOG="$catalog" PACK="$pack" RUNS="$runs"
-sbatch -A "$account" --output="$runs/external-%A_%a.log" external.sbatch
-# After all eight jobs finish, run step 7.
+export CATALOG="$catalog"
+bash submit.sh external "$account" "$pack" "$geo" "$runs"
+# After the arrays finish, run step 7.
 ```
 
 | Task | Readout |
@@ -245,12 +278,18 @@ The interim report goes to `$runs/allocation-curves/` and includes shared exposu
 To include actual training GPU-hours, export Slurm accounting after the training jobs have ended, including cancelling any unused pending continuation jobs. The report uses elapsed time and allocated GPU count for the job IDs in both training ledgers. Queue waits, calibration and separately submitted evaluation jobs are outside the training totals.
 
 ```bash
-ids=$(cut -f1 "$runs/train/mlm/submissions.tsv" "$runs/train/joint/submissions.tsv" | paste -sd, -)
-sacct -XP -j "$ids" --format=JobIDRaw,ElapsedRaw,AllocTRES%180,State > "$runs/training-accounting.psv"
-python allocation_report.py "$runs" --sacct-file "$runs/training-accounting.psv"
+ids=$(cut -f1 "$runs"/train/*/submissions.tsv | paste -sd, -)
+sacct -XP --duplicates -j "$ids" --format=JobIDRaw,ElapsedRaw,AllocTRES%180,State > "$runs/training-accounting.psv"
+for arm in joint distance tokens; do
+    if [[ -f "$runs/train/$arm/final.pt" ]]; then
+        python allocation_report.py "$runs" --arm "$arm" --sacct-file "$runs/training-accounting.psv"
+    fi
+done
 ```
 
-**Offline checks.** With both requirement sets, `requirements-external.txt` and MMseqs2 installed, run `python smoke.py`, `python smoke_external.py` and `python smoke_parallel.py`. The external test uses a small fixture and explicitly simulated throughput to exercise holdout screening, cohort sizing and all four comparisons.
+Optional reports go to `allocation-report-distance/` and `allocation-report-tokens/`. Each uses the same MLM reference. You can also use `--arm distance` or `--arm tokens` with `--curves-only`.
+
+**Offline checks.** With both requirement sets, `requirements-external.txt` and MMseqs2 installed, run `python smoke_v5.py`, `python smoke.py`, `python smoke_external.py` and `python smoke_parallel.py`. The external test uses a small fixture and explicitly simulated throughput to exercise holdout screening, cohort sizing and all four comparisons.
 
 ## Data attribution
 

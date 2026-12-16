@@ -20,7 +20,7 @@ from protocol import CS219_STATES
 
 
 DATASET = "MichelNivard/uniref30-afdb-3di-cs219-ca"
-REVISION = "47697325952f7615ca44ac7c692be8c0a0764d61"
+REVISION = "c64a42115b909f2b8b100c0d8c72cdf97f54c886"
 AA_IDS = bytes(AA.index(chr(i)) if chr(i) in AA else 255 for i in range(256))
 SPLITS = ("valid", "test", "train")
 COLUMNS = ["sequence", "sequence_sha256", "length", "three_di", "cs219", "ca_xyz", "plddt"]

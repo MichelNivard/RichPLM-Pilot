@@ -12,10 +12,11 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from compare import read
-from external import paired_results
+from external import named_metrics, paired_results
+from followup import accounted_hours, owners_for
+from protocol import PRIMARY, OPTIONAL
 from fetch import sha256
 
-ARMS = ("mlm", "joint")
 TASKS = ("dms", "ec", "loc", "tape")
 
 
@@ -59,12 +60,12 @@ def endpoint(runs, arm):
     )
 
 
-def read_curves(runs):
-    paths = [runs / "train" / arm / "validation_curve.json" for arm in ARMS]
+def read_curves(runs, arms=PRIMARY):
+    paths = [runs / "train" / arm / "validation_curve.json" for arm in arms]
     if all(p.exists() for p in paths):
         curves = [json.loads(p.read_text()) for p in paths]
     else:
-        curves = [endpoint(runs, arm) for arm in ARMS]
+        curves = [endpoint(runs, arm) for arm in arms]
     a, b = curves
     for key in ("masked_by_protein", "mask_hash", "protocol", "seed", "split"):
         if a[key] != b[key]:
@@ -75,7 +76,7 @@ def read_curves(runs):
     ]
     if (
         stats[0] != stats[1]
-        or [c["signature"]["arm"] for c in curves] != list(ARMS)
+        or [c["signature"]["arm"] for c in curves] != list(arms)
         or a["split"] != "valid"
     ):
         raise ValueError("unmatched validation exposure or training configurations")
@@ -117,7 +118,7 @@ def read_curves(runs):
     return stats[0], rows
 
 
-def plot(rows, out, joint_label):
+def plot(rows, out, joint_label, arm):
     tokens = np.array([r["training_residues"] for r in rows])
     divisor = 1e6 if max(tokens) >= 1e6 else 1
     x = tokens / divisor
@@ -140,7 +141,7 @@ def plot(rows, out, joint_label):
     else:
         b.vlines(x, low, high, color="#bc7c62", linewidth=3, label="Paired 95% interval")
     b.plot(x, delta, "o-", color="#843c22", ms=3.5)
-    b.set_ylabel("Joint minus\nsequence only")
+    b.set_ylabel(f"{arm.capitalize()} minus\nsequence only")
     b.legend(frameon=False, fontsize=8)
     b.set_xlabel("Training residues seen per arm" + (" (millions)" if divisor > 1 else ""))
     for ax in (a, b):
@@ -151,12 +152,14 @@ def plot(rows, out, joint_label):
     plt.close(fig)
 
 
-def benchmark_table(runs, signature, final, out):
+def benchmark_table(runs, signature, final, out, arms=PRIMARY):
     rows = []
-    hashes = [sha256(runs / "train" / arm / "final.pt") for arm in ARMS]
+    hashes = [sha256(runs / "train" / arm / "final.pt") for arm in arms]
     catalog = None
     for task in TASKS:
-        pair, results = paired_results(task, *(runs / "external" / task / arm for arm in ARMS))
+        pair, results = paired_results(task, *(runs / "external" / task / arm for arm in arms))
+        if [x["arm"] for x in pair] != list(arms):
+            raise ValueError("incorrect external arm")
         for data, digest in zip(pair, hashes):
             p = data["position"]
             if (
@@ -169,7 +172,9 @@ def benchmark_table(runs, signature, final, out):
             if catalog is not None and data["catalog"] != catalog:
                 raise ValueError("external evaluations use different catalogs")
             catalog = data["catalog"]
-        (out / f"{task}_paired.json").write_text(json.dumps(results, indent=2, allow_nan=False))
+        (out / f"{task}_paired.json").write_text(
+            json.dumps(named_metrics(results, arms[1]), indent=2, allow_nan=False)
+        )
         for group, g in results.items():
             if task == "dms":
                 metrics = {"Spearman correlation": g}
@@ -202,50 +207,9 @@ def benchmark_table(runs, signature, final, out):
     return rows
 
 
-def gpu_hours(runs, export):
-    """Sum elapsed seconds times allocated GPUs for each arm's registered training jobs."""
-    owners = {}
-    totals = dict.fromkeys(ARMS, 0.0)
-    for arm in ARMS:
-        ledger = runs / "train" / arm / "submissions.tsv"
-        for line in ledger.read_text().splitlines():
-            job, _, _ = line.split()
-            if job in owners:
-                raise ValueError(f"duplicate job {job} in submission ledgers")
-            owners[job] = arm
+def gpu_hours(runs, export, arms=PRIMARY):
     with export.open() as f:
-        seen = set()
-        for r in csv.DictReader(f, delimiter="|"):
-            job = r["JobIDRaw"].strip()
-            if job not in owners:
-                continue
-            if job in seen:
-                raise ValueError(f"ambiguous accounting rows for job {job}")
-            seen.add(job)
-            state = r["State"].split()[0].rstrip("+")
-            if state not in {
-                "COMPLETED",
-                "CANCELLED",
-                "FAILED",
-                "TIMEOUT",
-                "NODE_FAIL",
-                "OUT_OF_MEMORY",
-                "PREEMPTED",
-                "BOOT_FAIL",
-                "DEADLINE",
-            }:
-                raise ValueError(f"job {job} has unfinished accounting ({state})")
-            seconds = int(r["ElapsedRaw"])
-            resources = dict(v.split("=", 1) for v in r["AllocTRES"].split(",") if "=" in v)
-            gpus = int(resources.get("gres/gpu", 0)) or sum(
-                int(v) for k, v in resources.items() if k.startswith("gres/gpu:")
-            )
-            if seconds and not gpus:
-                raise ValueError(f"missing allocated GPU count for job {job}")
-            totals[owners[job]] += seconds * gpus / 3600
-    if seen != owners.keys() or not all(totals.values()):
-        raise ValueError("accounting export must cover training jobs from both arms")
-    return totals
+        return accounted_hours(owners_for(runs, arms), f)
 
 
 def main():
@@ -259,20 +223,27 @@ def main():
     parser.add_argument(
         "--sacct-file", type=Path, help="pipe-delimited Slurm training-job accounting export"
     )
+    parser.add_argument("--arm", choices=("joint",) + OPTIONAL, default="joint")
     args = parser.parse_args()
-    signature, curve = read_curves(args.runs)
+    arms = ("mlm", args.arm)
+    signature, curve = read_curves(args.runs, arms)
     last = curve[-1]
     if not args.curves_only and last["training_residues"] < signature["tokens"]:
         parser.error(
             "both training arms must finish for the external report; use --curves-only for an interim figure"
         )
     out = args.runs / ("allocation-curves" if args.curves_only else "allocation-report")
+    if args.arm in OPTIONAL:
+        out = out.with_name(out.name + "-" + args.arm)
     out.mkdir(parents=True, exist_ok=True)
-    table(out / "validation_loss.csv", curve)
+    table(out / "validation_loss.csv", named_metrics(curve, args.arm))
     joint_label = "Sequence + structure"
     if signature.get("loss_version", 1) >= 4:
         joint_label += " + CS219"
-    plot(curve, out, joint_label)
+    joint_label = {"distance": "Sequence + distances", "tokens": "Sequence + 3Di + CS219"}.get(
+        args.arm, joint_label
+    )
+    plot(curve, out, joint_label, args.arm)
     text = [
         "# RichPLM pilot allocation evidence",
         "",
@@ -280,7 +251,7 @@ def main():
         "",
         f"The two encoders saw {last['training_proteins']:,} protein presentations and {last['training_residues']:,} residues per arm at the last shared measurement. The validation set contributed {last['masked_tokens']:,} selected amino acids across {last['validation_proteins']:,} proteins.",
         "",
-        f"At that exposure, the sequence-only loss was **{last['mlm_nll']:.4f}** and the joint loss was **{last['joint_nll']:.4f}** nats per selected amino acid. The joint-minus-sequence-only difference was **{last['joint_minus_mlm']:+.4f}** (paired 95% interval {last['ci_low']:+.4f} to {last['ci_high']:+.4f}). A negative difference favours the joint model.",
+        f"At that exposure, the sequence-only loss was **{last['mlm_nll']:.4f}** and the **{joint_label}** loss was **{last['joint_nll']:.4f}** nats per selected amino acid. The difference was **{last['joint_minus_mlm']:+.4f}** (paired 95% interval {last['ci_low']:+.4f} to {last['ci_high']:+.4f}). A negative difference favours **{joint_label}**.",
         "",
         "![Held-out validation loss](validation_loss.png)",
         "",
@@ -290,14 +261,14 @@ def main():
     if args.sacct_file:
         if args.curves_only:
             parser.error("attach final training accounting to the complete report")
-        totals = gpu_hours(args.runs, args.sacct_file)
+        totals = gpu_hours(args.runs, args.sacct_file, arms)
         text += [
             "## Recorded training compute",
             "",
             "| Arm | GPU-hours | Million training residues per GPU-hour |",
             "|---|---:|---:|",
         ]
-        for arm, name in zip(ARMS, ("Sequence only", joint_label)):
+        for arm, name in zip(arms, ("Sequence only", joint_label)):
             text.append(
                 f"| {name} | {totals[arm]:.2f} | {last['training_residues'] / 1e6 / totals[arm]:.3f} |"
             )
@@ -309,13 +280,13 @@ def main():
     if len(curve) == 1:
         text += ["Only one matched point is available. The figure shows that observation.", ""]
     if not args.curves_only:
-        rows = benchmark_table(args.runs, signature, last, out)
+        rows = benchmark_table(args.runs, signature, last, out, arms)
         if rows:
-            table(out / "external_results.csv", rows)
+            table(out / "external_results.csv", named_metrics(rows, args.arm))
         text += [
             "## External validation at the final matched exposure",
             "",
-            "| Benchmark | Panel | Metric | Proteins | Sequence only | Joint | Difference (95% interval) |",
+            f"| Benchmark | Panel | Metric | Proteins | Sequence only | {joint_label} | Difference (95% interval) |",
             "|---|---|---|---:|---:|---:|---|",
         ]
         names = {"dms": "ProteinGym", "ec": "CLEAN", "loc": "DeepLoc", "tape": "TAPE"}

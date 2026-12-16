@@ -138,7 +138,8 @@ def check_distances():
             pred = (left(h[row, i]) @ right(h[row, j]) + left(h[row, j]) @ right(h[row, i])) / (
                 2 * math.sqrt(probe.pair_rank)
             ) + probe.distance_relpos_bias.weight[j - i, 0]
-            target = torch.log1p(torch.dist(xyz[row, i], xyz[row, j]).clamp_max(64))
+            pred = torch.log1p(10 * torch.nn.functional.softplus(pred))
+            target = torch.log1p(torch.dist(xyz[row, i], xyz[row, j]))
             error = (pred - target).square()
             all_pairs.append(error)
             if j - i >= 24:
