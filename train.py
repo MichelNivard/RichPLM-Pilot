@@ -89,7 +89,7 @@ def main():
     preset = Preset(32, 2, 4, 128, 8) if args.tiny else Preset()
     data = Corpus(args.pack, "train", args.geometry)
     if args.arm in OPTIONAL and (data.loss_version < 5 or args.calibration):
-        parser.error("optional arms need a v5 UniRef30 pack after primary calibration")
+        parser.error("optional arms require a UniRef30 pack with loss version 5 or later")
     model = ProteinTransformer(preset, cs219=data.loss_version >= 4).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=0.01, fused=use_cuda)
     manifest = json.loads((args.pack / "manifest.json").read_text())
@@ -152,9 +152,9 @@ def main():
         ck = torch.load(latest, map_location="cpu", weights_only=False)
         # A resumed run must keep the objective used for its preceding updates.
         signature["loss_version"] = ck["signature"].setdefault("loss_version", 1)
-        versions = (4, LOSS_VERSION) if data.loss_version >= 4 else (1, 2, 3)
+        versions = (4, 5, LOSS_VERSION) if data.loss_version >= 4 else (1, 2, 3)
         if args.arm in OPTIONAL:
-            versions = (LOSS_VERSION,)
+            versions = (5, LOSS_VERSION)
         if args.calibration and signature["loss_version"] != data.loss_version:
             raise ValueError("start fresh calibration after changing the objective")
         if signature["loss_version"] not in versions:

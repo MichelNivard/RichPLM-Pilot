@@ -9,7 +9,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from protocol import LINEAR_MSE_SCALE
+from protocol import LINEAR_MSE_SCALE, LOSS_VERSION
 from batches import Corpus
 from model import Preset, ProteinTransformer
 from objectives import LONG_RANGE, corrupt, full_predictions, pair_errors, protein_mean
@@ -28,7 +28,7 @@ def measure(model, batch, seed):
         ).sum().clamp_min(1)
 
     scores, target, use, sep = full_predictions(model, h, xyz, valid)
-    log, raw = pair_errors(scores, target, 5)
+    global_log, long_log, raw = pair_errors(scores, target, LOSS_VERSION)
     long = use & (sep >= LONG_RANGE)
     if not long.any():
         raise ValueError("need eligible long-range pairs")
@@ -36,8 +36,8 @@ def measure(model, batch, seed):
         mlm=ce(model.aa, aa.masked_fill(~masked, -100)),
         three_di=ce(model.three_di, ss),
         cs219=ce(model.cs219, cs),
-        global_log=protein_mean(log, use)[0],
-        long_log=protein_mean(log, long)[0],
+        global_log=protein_mean(global_log, use)[0],
+        long_log=protein_mean(long_log, long)[0],
         raw_A2=protein_mean(raw, long)[0],
     )
     gradients = {

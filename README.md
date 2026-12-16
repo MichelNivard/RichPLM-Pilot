@@ -23,17 +23,17 @@ All arms learn masked amino acids. The optional arms test the distance objective
 | `distance` | MLM and all three distance losses | 1/4 | Both primary runs finish in ≤200 GPU-hours **each** |
 | `tokens` | MLM, 3Di and CS219 | 1/3 | All three earlier runs finish in ≤200 GPU-hours **each** |
 
-MLM selects 15% of positions for mask/random/keep corruption. The 3Di and CS219 heads predict all defined states. The distance head predicts a single symmetric Cα map per crop. Version 5 removes the 64 Å cap from both log losses and adds a scaled squared error on the original Å distances.
+MLM selects 15% of positions for mask/random/keep corruption. The 3Di and CS219 heads predict all defined states. The distance head predicts a single symmetric Cα map per crop. Version 6 caps both the prediction and the target at 64 Å for the global log loss only. Both long-range losses use the original distances.
 
 | Distance term | Squared error | Eligible pairs |
 |---|---|---|
-| `distance_global` | (log(1 + predicted Å) − log(1 + true Å))² | Every confident pair with i < j |
-| `distance_long` | Same log error | Sequence separation ≥24 |
+| `distance_global` | (log(1 + min(predicted Å, 64)) − log(1 + min(true Å, 64)))² | Every confident pair with i < j |
+| `distance_long` | (log(1 + predicted Å) − log(1 + true Å))² | Sequence separation ≥24 |
 | `distance_long_linear` | (predicted Å − true Å)² / 256 | Sequence separation ≥24 |
 
-All three terms reuse the same target and prediction. They average within a crop and then over eligible crops. A 16 Å miss contributes 1 to the linear loss, a 32 Å miss contributes 4, and an 80 Å miss contributes 25. Large errors keep growing without a cutoff.
+A 90 Å prediction for a 120 Å target contributes zero global error. If the residues are at least 24 positions apart, both long-range terms still penalize the 30 Å miss. All three terms reuse the same distance map. They average within a crop and then over eligible crops. A 16 Å miss contributes 1 to the linear loss, a 32 Å miss contributes 4, and an 80 Å miss contributes 25. Large errors keep growing without a cutoff.
 
-**Why divide by 256?** On eight real batches at initialization, the raw Å² gradient at the encoder output was about 252 times the typical individual gradient across the other five losses (median of within-batch ratios). Dividing by 16² put that ratio near 1. We freeze the same divisor for `joint` and `distance`. It adds one scalar multiplication and requires no extra backward pass during training. The logs show both `distance_long_mse_A2` (raw) and `distance_long_linear` (scaled). The balance can shift during training. Check validation MLM and the close-pair bias in step 5. [Gradient audit](EXPERIMENT.md#choosing-the-linear-loss-scale)
+**Why divide by 256?** In the v5 audit of eight real batches at initialization, the raw Å² gradient at the encoder output was about 252 times the typical individual gradient across the other five losses (median of within-batch ratios). Dividing by 16² put that ratio near 1. We freeze the same divisor for `joint` and `distance`. It adds one scalar multiplication and requires no extra backward pass during training. The logs show both `distance_long_mse_A2` (raw) and `distance_long_linear` (scaled). The balance can shift during training. Check validation MLM and the close-pair bias in step 5. [Gradient audit](EXPERIMENT.md#choosing-the-linear-loss-scale)
 
 One corrupted sequence serves every objective. Both auxiliary classifiers see the same hidden states, including positions where the amino acid remains visible. Their targets enter only the loss. Padding, undefined 3Di (20) and CS219 ANY (219) are ignored independently. State zero is valid in both alphabets. The pLDDT cutoff affects only geometry. Each head normalizes by its own eligible targets across workers.
 
@@ -41,7 +41,7 @@ One corrupted sequence serves every objective. Both auxiliary classifiers see th
 
 All arms make one pass over the same frozen training proteins, crops, batches and amino-acid masks. Slurm time limits govern checkpointing. Of 1,000 H100-hours, 20 cover calibration, up to 800 cover training across all arms, 120 cover evaluation and 60 remain for recovery. Step 7 produces the validation MLM curves, paired external benchmarks and optional GPU-hour table. [Experiment design and original repo review](EXPERIMENT.md)
 
-**Upgrading from v4.** Keep existing runs in their original directories. Resuming a v4 checkpoint preserves its old capped distances. To use v5, recalibrate, freeze a new production cohort and start every arm from scratch. You can reuse a verified Parquet cache.
+**Upgrading to v6.** A resumed training checkpoint keeps its recorded objective, including the uncapped global loss in v5. To use the new global cap, start a fresh matched run with v6 calibration and a new production manifest. Keep existing runs in their original directories. You can reuse a verified Parquet cache.
 
 ## 1. Prepare the external tests and candidate pool on CPU
 
@@ -56,12 +56,12 @@ python -m pip install -r requirements-prep.txt -r requirements-external.txt
 mmseqs version
 
 revision=c64a42115b909f2b8b100c0d8c72cdf97f54c886
-work=$PWD/work/$revision-v5
+work=$PWD/work/$revision-v6
 catalog=$work/benchmarks
 pool=$work/pool
 screen=$work/screen
 cal=$work/calibration-pack
-runs=$PWD/runs/$revision-v5
+runs=$PWD/runs/$revision-v6
 mkdir -p "$runs"
 python benchmarks.py "$work/downloads" "$catalog"
 python uniref.py "$PWD/work/parquet" "$pool" --revision "$revision"
@@ -164,21 +164,21 @@ The planner accounts for each queue entry and can reduce the cohort equally for 
 ```bash
 server=USER@CLUSTER
 project=/path/to/shared/RichPLM-Pilot
-ssh "$server" "mkdir -p '$project/work/$revision-v5' '$project/runs/$revision-v5'"
+ssh "$server" "mkdir -p '$project/work/$revision-v6' '$project/runs/$revision-v6'"
 git archive HEAD | ssh "$server" "tar -x -C '$project'"
-rsync -a --partial --exclude=identity.sqlite "$cal" "$server:$project/work/$revision-v5/"
+rsync -a --partial --exclude=identity.sqlite "$cal" "$server:$project/work/$revision-v6/"
 # After calibration on the server:
-rsync -a --include='*/' --include=layouts.txt --include=calibration.json --include=steps.jsonl --exclude='*' "$server:$project/runs/$revision-v5/calibrate/" "$runs/calibrate/"
+rsync -a --include='*/' --include=layouts.txt --include=calibration.json --include=steps.jsonl --exclude='*' "$server:$project/runs/$revision-v6/calibrate/" "$runs/calibrate/"
 # After step 4 on the workstation:
-rsync -a --partial --exclude=identity.sqlite "$pack" "$catalog" "$server:$project/work/$revision-v5/"
-rsync -a "$runs/ec-sequence.json" "$server:$project/runs/$revision-v5/"
+rsync -a --partial --exclude=identity.sqlite "$pack" "$catalog" "$server:$project/work/$revision-v6/"
+rsync -a "$runs/ec-sequence.json" "$server:$project/runs/$revision-v6/"
 ```
 
 In a new server shell, set the same `revision` and Slurm `account` as above, then restore the paths from the project root.
 
 ```bash
-work=$PWD/work/$revision-v5
-runs=$PWD/runs/$revision-v5
+work=$PWD/work/$revision-v6
+runs=$PWD/runs/$revision-v6
 catalog=$work/benchmarks
 cal=$work/calibration-pack
 calgeo=$cal/geometry
@@ -220,7 +220,7 @@ for arm in joint distance tokens; do
 done
 ```
 
-**Check for shrinkage.** Open `$runs/valid/joint/distance_calibration.csv`. For confident pairs at sequence separation ≥24, compare `true_mean_A`, `predicted_mean_A`, `bias_A`, MAE and RMSE in Å. Positive bias below 8 Å means close pairs are predicted too far apart. Negative bias above 64 Å means distant pairs are predicted too close. The 64 Å boundary is only a reporting bin. Use `trained` for the native head of `joint` and `distance`, and `probe` for an identical fresh frozen-encoder probe across all arms. These diagnostics pool pairs and give longer chains more weight. The training loss averages by protein.
+**Check for shrinkage.** Open `$runs/valid/joint/distance_calibration.csv`. For confident pairs at sequence separation ≥24, compare `true_mean_A`, `predicted_mean_A`, `bias_A`, MAE and RMSE in Å. Positive bias below 8 Å means close pairs are predicted too far apart. Negative bias above 64 Å means distant pairs are predicted too close. The report uses uncapped predictions and targets throughout, including the ≥64 Å bin. Use `trained` for the native head of `joint` and `distance`, and `probe` for an identical fresh frozen-encoder probe across all arms. These diagnostics pool pairs and give longer chains more weight. The training loss averages by protein.
 
 Each arm has a separate checkpoint chain. Within an arm, each segment depends on successful completion of the preceding segment. It checkpoints five minutes before the requested limit and resumes at the next minibatch. The final reservation is shortened to keep the sum within the GPU-hour ceiling. Jobs exit when `final.pt` is present. Each comparison checks the final training position against MLM. Compare these counts with the production manifest before interpreting performance.
 

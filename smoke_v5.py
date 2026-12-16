@@ -21,13 +21,32 @@ def check_terms():
     # A score giving exactly 10 Å. The two targets used to collapse to 64 Å.
     raw = torch.tensor([1.0, 1.0]).expm1().log().requires_grad_()
     targets = torch.tensor([80.0, 120.0])
-    log, linear = pair_errors(raw, targets, 5)
+    old_global, log, linear = pair_errors(raw, targets, 5)
+    torch.testing.assert_close(old_global, log)
     torch.testing.assert_close(log, (targets.log1p() - torch.tensor(11.0).log()).square())
     torch.testing.assert_close(linear, torch.tensor([4900.0, 12100.0]))
-    legacy, old_linear = pair_errors(raw, targets, 4)
+    legacy, _, old_linear = pair_errors(raw, targets, 4)
     assert legacy[0] == legacy[1] and old_linear is None
     (log + linear).sum().backward()
     assert torch.isfinite(raw.grad).all() and (raw.grad < 0).all()
+
+    # True distances and predictions independently cross the 64 Å boundary.
+    pred = torch.tensor([20.0, 32.0, 64.0, 80.0, 90.0, 120.0])
+    target = torch.tensor([15.0, 90.0, 90.0, 20.0, 120.0, 64.0])
+    scores = (pred / 10).expm1().log().requires_grad_()
+    global_log, long_log, long_linear = pair_errors(scores, target, LOSS_VERSION)
+    expected = (pred.clamp_max(64).log1p() - target.clamp_max(64).log1p()).square()
+    torch.testing.assert_close(global_log, expected)
+    torch.testing.assert_close(long_log, (pred.log1p() - target.log1p()).square())
+    torch.testing.assert_close(long_linear, (pred - target).square())
+    assert global_log[4] == 0 and long_log[4] > 0 and long_linear[4] > 0
+    g = torch.autograd.grad(global_log.sum(), scores, retain_graph=True)[0]
+    assert g[1] < 0 and (g[3:] == 0).all()
+    for term in (long_log, long_linear):
+        g = torch.autograd.grad(term.sum(), scores, retain_graph=True)[0]
+        assert g[3] > 0 and g[4] < 0 and g[5] > 0
+    probe, _, _ = pair_errors(scores, target, LOSS_VERSION, probe=True)
+    torch.testing.assert_close(probe, long_log)
 
     diagnostic = DistanceCalibration("cpu", True)
     diagnostic.add("trained", torch.tensor([6.0, 8.0, 20.0, 40.0, 64.0]), raw.detach()[0].expand(5))
@@ -56,6 +75,9 @@ def check_terms():
                 terms += ["distance_global", "distance_long", "distance_long_linear"]
                 if mode == "full":
                     assert parts["eligible_pairs"] == 3 and parts["eligible_long_pairs"] == 1
+                    capped = torch.tensor([64.0, 64.0, 40.0]).log1p()
+                    expected = (capped - torch.tensor(11.0).log()).square().mean()
+                    torch.testing.assert_close(parts["distance_global"], expected)
                 torch.testing.assert_close(parts["distance_long"], log[1])
                 torch.testing.assert_close(
                     parts["distance_long_linear"], linear[1] * LINEAR_MSE_SCALE
@@ -117,7 +139,7 @@ wc -l < "$RUNS/jobs"''',
             world_size=4,
             tokens=1000,
             compile=True,
-            loss_version=5,
+            loss_version=LOSS_VERSION,
         )
         if arm in GEOMETRY:
             sig["distance_mode"] = "full"
@@ -195,4 +217,6 @@ if __name__ == "__main__":
     check_terms()
     with tempfile.TemporaryDirectory() as tmp:
         check_launcher(Path(tmp))
-    print("PASS: v5 losses, four arms, matched checkpoints, Slurm gates and reservations")
+    print(
+        "PASS: global cap, uncapped long-range losses, four arms, matched checkpoints, Slurm gates and reservations"
+    )
