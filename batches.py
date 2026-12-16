@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from fetch import sha256
-from protocol import CS219_STATES, pack_loss_version
+from protocol import BUCKETS, CS219_STATES, pack_loss_version
 
 
 class Corpus:
@@ -38,7 +38,7 @@ class Corpus:
 
     def batches(self, seed, epoch, padded_tokens, geom_only=False):
         rng = np.random.default_rng([seed, epoch])
-        cuts = (64, 128, 192, 256, 384, 512)
+        cuts = BUCKETS
         starts, pools, sizes = [], [], []
         low = 0
         for hi in cuts:

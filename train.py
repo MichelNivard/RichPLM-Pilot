@@ -3,6 +3,7 @@
 import argparse
 from bisect import bisect_right
 import json
+import itertools
 import math
 import os
 import time
@@ -24,6 +25,39 @@ def atomic_save(payload, path):
     tmp = path.with_suffix(".part")
     torch.save(payload, tmp)
     os.replace(tmp, path)
+
+
+def stress_rows(data, batch):
+    """Fill the longest bucket with real geometry, repeating only during warmup."""
+    import numpy as np
+
+    candidates = np.flatnonzero((data.length == 512) & (data.ptr >= 0))
+    rows = []
+    for row in candidates:
+        start = int(data.ptr[row])
+        if np.isfinite(data.xyz[start : start + 512]).all(1).sum() >= 2:
+            rows.append(row)
+            if len(rows) == batch // 512:
+                break
+    if not rows:
+        raise ValueError("batch sweep needs a 512-residue crop with confident coordinates")
+    return np.resize(np.asarray(rows), batch // 512)
+
+
+def peak_memory(device, world):
+    # Measure the busiest rank, including the allocator cache. The model
+    # can otherwise appear to fit on rank zero while another rank is full.
+    if device.type != "cuda":
+        return {}
+    allocated = torch.cuda.max_memory_allocated(device)
+    reserved = torch.cuda.max_memory_reserved(device)
+    total = torch.cuda.get_device_properties(device).total_memory
+    stats = torch.tensor(
+        [allocated / 2**30, reserved / 2**30, reserved / total], device=device, dtype=torch.float64
+    )
+    if world > 1:
+        dist.all_reduce(stats, op=dist.ReduceOp.MAX)
+    return dict(zip(("peak_allocated_gib", "peak_reserved_gib", "peak_fraction"), stats.tolist()))
 
 
 def main():
@@ -65,7 +99,19 @@ def main():
     parser.add_argument(
         "--calibration", action="store_true", help="write a completed throughput record"
     )
+    parser.add_argument(
+        "--sweep",
+        action="store_true",
+        help="disposable calibration, including 512-residue memory stress",
+    )
     args = parser.parse_args()
+    if args.sweep and (
+        not args.calibration
+        or args.padded_tokens < 512
+        or args.arm not in PRIMARY
+        or args.distance_mode == "sampled"
+    ):
+        parser.error("sweep requires full-distance primary calibration and at least 512 tokens")
     if args.geometry is None and (args.pack / "geometry/manifest.json").is_file():
         args.geometry = args.pack / "geometry"
     if args.arm in GEOMETRY and not args.geometry:
@@ -148,6 +194,8 @@ def main():
     latest = args.run / "latest.pt"
     distance_mode = args.distance_mode or "full"
     step = tokens = epoch = cursor = proteins = 0
+    if args.sweep and (latest.exists() or (args.run / "steps.jsonl").exists()):
+        raise ValueError("sweep requires a fresh trial directory")
     if latest.exists():
         ck = torch.load(latest, map_location="cpu", weights_only=False)
         # A resumed run must keep the objective used for its preceding updates.
@@ -229,8 +277,15 @@ def main():
     initial_step = step
     initial_tokens = tokens
     mark, previous_tokens = time.monotonic(), tokens
+    stress = stress_rows(data, args.padded_tokens) if args.sweep else None
+    stress_tokens = 0
     while tokens < args.tokens:
-        for index, rows in enumerate(data.batches(args.seed, epoch, args.padded_tokens)):
+        batches = data.batches(args.seed, epoch, args.padded_tokens)
+        if args.sweep and epoch == 0:
+            # Test a full step and another with AdamW state already allocated.
+            # These steps fall inside the discarded warmup, never in production.
+            batches = itertools.chain((stress, stress), batches)
+        for index, rows in enumerate(batches):
             if index < cursor:
                 continue
             batch = data.get(
@@ -241,6 +296,8 @@ def main():
                 want_cs219=args.arm in ("joint", "tokens") and data.loss_version >= 4,
             )
             n = int(data.length[rows].sum())
+            if args.sweep and step < 2:
+                stress_tokens += n
             # Same warmup and cosine decay at the same biological token count in both arms.
             progress = min(1.0, (tokens + n) / args.tokens)
             ratio = (
@@ -310,9 +367,12 @@ def main():
                 flag = torch.tensor(int(end_chunk), device=device)
                 dist.broadcast(flag, src=0)
                 end_chunk = bool(flag.item())
-            if step % args.save_every == 0 or end_chunk or tokens >= args.tokens:
+            if not args.sweep and (
+                step % args.save_every == 0 or end_chunk or tokens >= args.tokens
+            ):
                 save()
             if end_chunk or tokens >= args.tokens:
+                stats = peak_memory(device, world) if args.sweep else {}
                 if args.calibration and rank == 0:
                     report = dict(
                         arm=args.arm,
@@ -330,6 +390,8 @@ def main():
                         cohort_source=selection.get("source"),
                         elapsed_seconds=time.monotonic() - started,
                     )
+                    if args.sweep:
+                        report.update(stats, stress_tokens=stress_tokens, steps=step)
                     temp = args.run / "calibration.part"
                     temp.write_text(json.dumps(report, indent=2))
                     temp.replace(args.run / "calibration.json")

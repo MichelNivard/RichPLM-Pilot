@@ -37,6 +37,31 @@ fi
 
 case "$MODE" in
     calibrate)
+        if [[ -z ${LAYOUTS:-} ]]; then
+            # The 1-GPU scan releases three independent confirmation jobs.
+            # 210 + 90 + (2 + 4) * 130 = 1,080 GPU-minutes, including startup.
+            "$PYTHON" "$KIT/sweep.py" init "$RUNS/calibrate" "$PACK" "$GEO"
+            MODE=sweep
+            ARM=scan
+            GPUS=1
+            scan=$(submit 210)
+            scan=${scan%%;*}
+            [[ "$scan" =~ ^[0-9]+$ ]] || exit 2
+            printf '%s\t1\t210\n' "$scan" > "$RUNS/calibrate/submissions.tsv"
+            echo "Single-GPU batch scan: $scan"
+            ARM=confirm
+            for GPUS in 1 2 4; do
+                minutes=130
+                if [[ $GPUS == 1 ]]; then minutes=90; fi
+                jid=$(submit "$minutes" --dependency="afterok:$scan" --kill-on-invalid-dep=yes)
+                jid=${jid%%;*}
+                [[ "$jid" =~ ^[0-9]+$ ]] || exit 2
+                printf '%s\t%s\t%s\n' "$jid" "$GPUS" "$minutes" >> "$RUNS/calibrate/submissions.tsv"
+                echo "Scaling and confirmation on $GPUS GPU(s): $jid"
+            done
+            exit 0
+        fi
+        [[ ! -f "$RUNS/calibrate/sweep.json" ]] || { echo "Use a fresh calibration directory" >&2; exit 2; }
         read -r -a layouts <<< "${LAYOUTS:-1 2 4}"
         declare -A seen=()
         export CAL_LAYOUT

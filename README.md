@@ -82,7 +82,7 @@ calgeo=$cal/geometry
 
 This chooses up to 100,000 eligible proteins in a seeded random order. The pack includes the CS219 track and a `geometry/` directory. Cα coordinates are centered and stored in float16. Both endpoints must have pLDDT ≥70 for a distance label. Crops with fewer than two confident residues still contribute sequence, 3Di and CS219 targets.
 
-## 3. Measure throughput on the H100s
+## 3. Find the batch size that fits and the batch size that runs fastest
 
 On the cluster, load the site's CUDA-enabled PyTorch 2.5–2.x module or environment, then create the training venv with that Python. The commands below assume preparation and training share the same project directory. Workstation transfer instructions follow step 4.
 
@@ -91,27 +91,36 @@ python -m venv --system-site-packages .venv
 source .venv/bin/activate
 python -m pip install -r requirements-train.txt -r requirements-external.txt
 account=YOUR_SLURM_ACCOUNT
-export PADDED_TOKENS=8192 DISTANCE_MODE=full TRAIN_PASSES=1
-LAYOUTS="1 1-compiled 2 2-compiled 4 4-compiled" \
-    bash submit.sh calibrate "$account" "$cal" "$calgeo" "$runs"
+unset LAYOUTS
+bash submit.sh calibrate "$account" "$cal" "$calgeo" "$runs"
 squeue -u "$USER"
 ```
 
-**Training uses native PyTorch.** Both arms use BF16 autocast on CUDA, fused AdamW, length buckets to limit padding, and DistributedDataParallel with NCCL on multi-GPU jobs. The `-compiled` option applies [`torch.compile`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html) with TorchInductor to the shared encoder during training. The classifiers, distance losses, distributed reductions, validation and external evaluation stay in eager mode. Both paths save standard PyTorch weights.
+This submits **only the four calibration jobs**. The single-GPU scan runs first. The three confirmation jobs can start independently after it succeeds. A fresh `$runs/calibrate` directory prevents a second submission from spending the budget again. Setting `LAYOUTS` explicitly opts into the older fixed-batch comparison.
 
-**Test compilation within 20 H100-hours.** The command above compares eager and compiled execution at 1, 2 and 4 H100s for each arm. These are short trials. Only the two primary arms enter calibration. Optional arms inherit the selected layout. Each trial uses the same calibration sample and 8,192 padded tokens per global batch. The last five minutes of each reservation are for checkpointing.
+| Job | H100s | Maximum wall minutes | Maximum GPU-minutes |
+|---|---:|---:|---:|
+| Scan joint training in eager and compiled modes | 1 | 210 | 210 |
+| Confirm the selected batch on joint and MLM | 1 | 90 | 90 |
+| Test scaling and confirm both arms | 2 | 130 | 260 |
+| Test scaling and confirm both arms | 4 | 130 | 520 |
+| **Total** | | | **1,080 (18 GPU-hours)** |
 
-| GPUs per job | Minutes per job | Jobs across modes and arms | GPU-minutes |
-|---:|---:|---:|---:|
-| 1 | 100 | 4 | 400 |
-| 2 | 50 | 4 | 400 |
-| 4 | 25 | 4 | 400 |
+Two of the 20 H100-hours stay in reserve. Jobs exit when their trials finish. The launcher records job IDs, GPU counts and wall minutes in `$runs/calibrate/submissions.tsv`.
 
-Choose the layouts **before** submitting. Without `LAYOUTS`, the launcher retains the original eager-only trial on 1, 2 and 4 GPUs. Set `LAYOUTS="2 2-compiled"` to spend the same budget comparing both modes on two GPUs per arm. Use a fresh calibration directory for each comparison. For a direct run outside Slurm, `train.py --compile` enables compilation. Production automatically uses the mode in the selected manifest, including after a restart.
+1. **Find what fits.** The joint arm tries 4,096, 8,192, 16,384, 32,768, 65,536 and 131,072 padded tokens **per GPU** in each mode. Each trial starts a fresh process. Two batches of real 512-residue crops stress memory, including a second update with AdamW state allocated. A CUDA out-of-memory error ends the search for larger batches in that mode. Other failures are reported separately.
+2. **Find what runs fastest.** Each screening trial has a 15-minute slot. After the first ten steps, measure actual residues processed per second on the usual mix of lengths, excluding padding. Require at least 60 seconds of measurements and peak PyTorch reserved memory ≤90% of device capacity on every GPU. The margin leaves room for variation and memory used outside PyTorch. The largest tested batch is a lower bound on what fits if the scan never exhausts memory.
+3. **Check scaling and confirm.** For each mode, the two- and four-GPU jobs test up to two safe sizes from the scan, including the size nearest to preserving the single-GPU global batch. For each GPU count, choose the smallest global batch reaching at least 95% of the best safe joint throughput per GPU. Repeat it separately for joint and MLM, allowing 44 minutes per arm on one GPU and 29 minutes per arm on two or four. All slots include startup. Calibration weights are discarded.
 
-Compilation takes time and a new batch shape can trigger another compilation. The planner records steady nonpadding residues per second for each arm. It estimates overhead as elapsed time minus the time those residues would take at steady speed, floored at zero. It reserves that overhead for each production segment in case the next node has a cold cache. The existing 10% margin covers further variability. Keep the same PyTorch and CUDA environment for calibration and production.
+When all four jobs have finished, run the report.
 
-The planner requires completed, matched trials for the requested layouts, snapshot and six-term joint objective. If compilation fails on the cluster, you can still use a completed eager pair without spending more GPU-hours. In step 4, pass `--calibration "$runs/calibrate/gpu-1"` to select the single-GPU eager results alone, or point to another completed pair.
+```bash
+python sweep.py report "$runs/calibrate"
+```
+
+The report shows the largest completed batch, largest batch with 10% memory headroom and fastest safe batch for each single-GPU mode. It also lists the confirmed pairs. Open `$runs/calibrate/trials.csv` for per-GPU and global batch sizes, throughput, peak memory, startup estimates and failed attempts. If a stage fails, check its own `trials.csv` and the trial's `train.log`. Step 4 requires all stages to finish and at least one configuration to pass on both arms. Check billed time before scheduling any retries.
+
+**Training uses native PyTorch.** Both arms use CUDA BF16 autocast, fused AdamW, length buckets and DistributedDataParallel with NCCL for multi-GPU jobs. The compiled trials use [torch.compile](https://docs.pytorch.org/docs/stable/generated/torch.compile.html) on the shared encoder. Heads, distance losses, distributed reductions and evaluation stay in eager mode. Use the same PyTorch and CUDA environment for calibration and production.
 
 **Anvil wall time and billing.** The `ai` partition offers up to 48 hours per job on shared nodes containing four 80 GB H100s each. One H100 is a valid request. The launcher reserves six CPU cores and 48 GB host memory per GPU. Both arms are independent and can run concurrently. At the full 400 GPU-hours **per arm**, their overlapping training times would be:
 
@@ -148,7 +157,11 @@ print("Actual coordinate coverage", geo["coverage"])
 PYCODE
 ```
 
-By default the planner selects the layout that fits the most distinct proteins under 400 GPU-hours per arm. If two layouts cover the same corpus it chooses the shorter projected calendar time. For each combination of GPU count and execution mode, the arm with the smaller usable residue budget sets the limit. It walks the same random order and sums actual cropped lengths. Every arm then reads the same frozen manifest once. The manifest includes protein and residue counts, row hashes, the chosen GPU count, the `settings.compile` flag and the wall time and GPU-hours for every alternative.
+For each confirmed configuration, the planner takes the **slower arm's nonpadding residues per GPU-second**. It selects the smallest global batch within 5% of the best rate, breaking ties by shorter projected calendar time. This preserves more optimizer updates when larger batches give little extra speed. With `--wall-days`, it first keeps the configurations that fit the largest shared cohort before the deadline.
+
+For the chosen configuration, each arm has a 400 GPU-hour ceiling. The planner reserves the observed startup overhead for each segment and discounts steady throughput by 10%. The smaller residue budget determines how many proteins fit in one pass, up to the whole eligible pool. All arms inherit the same frozen rows, global batch, GPU count and compilation setting.
+
+Check `$pack/calibration.csv` for the two selected rows and projected cost of processing the full eligible pool. The production `manifest.json` records the selected cohort, exact number of optimizer updates per pass, rates and projected hours for each confirmed alternative. Projections exclude evaluation.
 
 **If you have a deadline**, use this command *in place of* the first `cohort.py` production command above. The example allows 14 calendar days from training submission and assumes 12 hours in queue before each segment on the critical path. Substitute estimates from your allocation. Calibration, CPU staging, optional runs and downstream evaluation take additional time. The assumed wait is a scenario input. Slurm controls the actual start times.
 
@@ -159,7 +172,7 @@ python cohort.py "$pool" "$screen" "$pack" --calibration "$runs/calibrate" \
 
 The planner accounts for each queue entry and can reduce the cohort equally for both arms if the deadline binds. Use `--chunk-hours 24` if shorter requests get better backfill on your allocation. The launcher reads the chosen segment length and GPU count from the manifest. For a sensitivity analysis use a fresh output directory for each candidate plan.
 
-**Preparing on a workstation.** Use the same code revision on both machines. Transfer the calibration pack including its geometry before step 3. Return the calibration layout list and each job’s completion record and throughput log to the workstation. Transfer the finished production pack, external catalog and EC baseline before step 5. Only the preparation machine needs the candidate pool and Parquet cache. Example commands from the workstation, after replacing the destination:
+**Preparing on a workstation.** Use the same code revision on both machines. Transfer the calibration pack including its geometry before step 3. Return the sweep records and throughput logs to the workstation. Transfer the finished production pack, external catalog and EC baseline before step 5. Only the preparation machine needs the candidate pool and Parquet cache. Example commands from the workstation, after replacing the destination:
 
 ```bash
 server=USER@CLUSTER
@@ -168,7 +181,7 @@ ssh "$server" "mkdir -p '$project/work/$revision-v7' '$project/runs/$revision-v7
 git archive HEAD | ssh "$server" "tar -x -C '$project'"
 rsync -a --partial --exclude=identity.sqlite "$cal" "$server:$project/work/$revision-v7/"
 # After calibration on the server:
-rsync -a --include='*/' --include=layouts.txt --include=calibration.json --include=steps.jsonl --exclude='*' "$server:$project/runs/$revision-v7/calibrate/" "$runs/calibrate/"
+rsync -a --include='*/' --include=sweep.json --include=done.json --include=trials.csv --include=submissions.tsv --include=layouts.txt --include=calibration.json --include=steps.jsonl --exclude='*' "$server:$project/runs/$revision-v7/calibrate/" "$runs/calibrate/"
 # After step 4 on the workstation:
 rsync -a --partial --exclude=identity.sqlite "$pack" "$catalog" "$server:$project/work/$revision-v7/"
 rsync -a "$runs/ec-sequence.json" "$server:$project/runs/$revision-v7/"
@@ -190,7 +203,7 @@ geo=$pack/geometry
 
 ```bash
 source .venv/bin/activate
-export PADDED_TOKENS=8192 DISTANCE_MODE=full TRAIN_PASSES=1
+export TRAIN_PASSES=1
 bash submit.sh train "$account" "$pack" "$geo" "$runs"
 # Optional. Keep this foreground monitor running in a persistent shell.
 bash submit.sh follow "$account" "$pack" "$geo" "$runs"
@@ -289,7 +302,7 @@ done
 
 Optional reports go to `allocation-report-distance/` and `allocation-report-tokens/`. Each uses the same MLM reference. You can also use `--arm distance` or `--arm tokens` with `--curves-only`.
 
-**Offline checks.** With both requirement sets, `requirements-external.txt` and MMseqs2 installed, run `python smoke_v5.py`, `python smoke.py`, `python smoke_external.py` and `python smoke_parallel.py`. The external test uses a small fixture and explicitly simulated throughput to exercise holdout screening, cohort sizing and all four comparisons.
+**Offline checks.** With both requirement sets, `requirements-external.txt` and MMseqs2 installed, run `python smoke_sweep.py`, `python smoke_v5.py`, `python smoke.py`, `python smoke_external.py` and `python smoke_parallel.py`. The external test uses a small fixture and explicitly simulated throughput to exercise holdout screening, cohort sizing and all four comparisons.
 
 ## Data attribution
 

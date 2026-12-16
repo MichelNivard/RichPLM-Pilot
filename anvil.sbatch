@@ -8,6 +8,9 @@
 set -euo pipefail
 export OMP_NUM_THREADS=2
 export TORCHINDUCTOR_COMPILE_THREADS="${TORCHINDUCTOR_COMPILE_THREADS:-2}"
+if [[ "$MODE" == sweep ]]; then
+    exec "$PYTHON" "$KIT/sweep.py" "$ARM" "$RUNS/calibrate" "$PACK" "$GEO" --gpus "$GPUS"
+fi
 if [[ "$MODE" == valid || "$MODE" == test ]]; then
     exec "$PYTHON" "$KIT/evaluate.py" "$PACK" "$GEO" "$RUNS/train/$ARM/final.pt" \
         "$RUNS/$MODE/$ARM" --split "$MODE"

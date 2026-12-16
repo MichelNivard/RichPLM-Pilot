@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 
 
-def steady_rate(path):
+def steady_rate(path, *, min_seconds=0):
     with path.open() as f:
         rows = [json.loads(line) for line in f if line.strip()]
     if len(rows) < 5 or any(b["tokens"] <= a["tokens"] for a, b in zip(rows, rows[1:])):
@@ -14,7 +14,12 @@ def steady_rate(path):
     # Discard initialization and two logging intervals. Rebuild elapsed seconds
     # from interval token counts and rates; different length buckets cost differently.
     deltas = [(b["tokens"] - a["tokens"], b["tokens_s"]) for a, b in zip(rows[2:], rows[3:])]
-    return sum(n for n, _ in deltas) / sum(n / r for n, r in deltas)
+    if any(not math.isfinite(r) or r <= 0 for _, r in deltas):
+        raise ValueError(f"{path}: invalid interval throughput")
+    seconds = sum(n / r for n, r in deltas)
+    if seconds < min_seconds:
+        raise ValueError(f"{path}: insufficient steady measurement time")
+    return sum(n for n, _ in deltas) / seconds
 
 
 def main():

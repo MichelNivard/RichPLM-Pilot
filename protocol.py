@@ -12,6 +12,7 @@ GLOBAL_CAP_A = 64.0
 # Coordinates, predictions and raw metrics stay in Å. Only the loss is scaled.
 LINEAR_MSE_SCALE = 1.0 / (16.0**2)
 CS219_STATES = 219
+BUCKETS = (64, 128, 192, 256, 384, 512)
 PRIMARY = ("mlm", "joint")
 OPTIONAL = ("distance", "tokens")
 GEOMETRY = ("joint", "distance")

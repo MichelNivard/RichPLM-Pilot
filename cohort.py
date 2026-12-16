@@ -6,13 +6,15 @@ import json
 import math
 import shutil
 import sqlite3
+import sys
 import tempfile
 from pathlib import Path
 
 import numpy as np
 from budget import steady_rate
 from fetch import sha256
-from protocol import CS219_STATES, pack_loss_version, residue_histogram
+from protocol import BUCKETS, CS219_STATES, pack_loss_version, residue_histogram
+from sweep import NEAR_PEAK, confirmed, write_table
 
 
 def measured_budget(calibration, source, hours, efficiency, active_hours, loss_version, chunk):
@@ -38,7 +40,10 @@ def measured_budget(calibration, source, hours, efficiency, active_hours, loss_v
         # Slurm segment, since the next node may have a cold compiler cache.
         overhead[arm] = 0.0
         if "tokens" in record:
-            excess = record["elapsed_seconds"] - record["tokens"] / rates[arm]
+            excess = (
+                record["elapsed_seconds"]
+                - (record["tokens"] - record.get("stress_tokens", 0)) / rates[arm]
+            )
             overhead[arm] = max(0.0, excess / 3600)
             if overhead[arm] >= chunk:
                 raise ValueError("calibration overhead exceeds the requested segment length")
@@ -64,6 +69,54 @@ def measured_budget(calibration, source, hours, efficiency, active_hours, loss_v
         efficiency=efficiency,
         settings=signatures[0],
     )
+
+
+def preferred_layout(layouts, deadline):
+    # If the user set a deadline, preserve the largest feasible common corpus first.
+    options = [x for x in layouts if x["proteins"] > 0]
+    if not options:
+        raise ValueError("no complete protein fits the requested selection")
+    if deadline is not None:
+        largest = max(x["proteins"] for x in options)
+        options = [x for x in options if x["proteins"] == largest]
+    peak = max(x["slower_arm_per_gpu_s"] for x in options)
+    near = [x for x in options if x["slower_arm_per_gpu_s"] >= NEAR_PEAK * peak]
+    return min(
+        near,
+        key=lambda x: (
+            x["settings"]["batch"],
+            max(x["projected_calendar_hours_by_arm"].values()),
+            -x["slower_arm_per_gpu_s"],
+        ),
+    )
+
+
+def updates(lengths, batch):
+    # Mirror Corpus.batches, including one partial tail per nonempty bucket.
+    counts = np.bincount(lengths, minlength=513).cumsum()
+    low = total = 0
+    for high in BUCKETS:
+        size = max(1, batch // high)
+        total += (int(counts[high] - counts[low]) + size - 1) // size
+        low = high
+    return total
+
+
+def project_trials(trials, tokens, efficiency, chunk, queue):
+    for row in trials:
+        if row["status"] != "ok":
+            continue
+        overhead = row["startup_s"] / 3600
+        work = tokens / (3600 * efficiency * row["residues_s"])
+        if overhead < chunk:
+            segments = math.ceil(work / (chunk - overhead))
+            wall = work + segments * overhead
+            row.update(
+                full_pool_residues=tokens,
+                full_pool_wall_h=wall,
+                full_pool_calendar_h=wall + segments * queue,
+                full_pool_gpu_h=wall * row["gpus"],
+            )
 
 
 def index_coordinates(pack):
@@ -239,6 +292,7 @@ def main():
         eligible_before_cap=int(allowed.sum()),
         excluded=int((~allowed).sum()),
     )
+    trials = None
     if a.calibration_size is not None:
         if a.calibration_size < 1:
             p.error("calibration size must be positive")
@@ -246,14 +300,20 @@ def main():
         info["kind"] = "calibration"
     else:
         requested = a.calibration / "layouts.txt"
-        paths = (
-            [a.calibration / ("gpu-" + g) for g in requested.read_text().split()]
-            if requested.exists()
-            else sorted(a.calibration.glob("gpu-*"))
-        )
-        if not paths:
-            paths = [a.calibration]  # Completed single-GPU calibration from earlier versions.
-        cumulative = np.cumsum(off[order.astype(np.int64) + 1] - off[order])
+        if (a.calibration / "sweep.json").exists():
+            paths, trials = confirmed(a.calibration)
+        elif requested.exists():
+            paths = [a.calibration / ("gpu-" + g) for g in requested.read_text().split()]
+        else:
+            paths = sorted(a.calibration.glob("gpu-*")) or [a.calibration]
+        lengths = off[order.astype(np.int64) + 1] - off[order]
+        cumulative = np.cumsum(lengths)
+        if not len(cumulative):
+            raise ValueError("empty screened training pool")
+        if trials is not None:
+            project_trials(
+                trials, int(cumulative[-1]), a.efficiency, a.chunk_hours, a.queue_hours_per_job
+            )
         alternatives = []
         for path in paths:
             budget, measured = measured_budget(
@@ -278,6 +338,8 @@ def main():
                     proteins=n,
                     residues=total,
                     residue_budget=budget,
+                    slower_arm_per_gpu_s=min(measured["rates"].values()) / gpus,
+                    optimizer_updates=updates(lengths[:n], measured["settings"]["batch"]),
                     projected_wall_hours_by_arm=wall,
                     projected_calendar_hours_by_arm={
                         arm: t + math.ceil(t / a.chunk_hours) * a.queue_hours_per_job
@@ -287,21 +349,33 @@ def main():
                     **measured,
                 )
             )
+        varying = {"gpus", "compile"}
+        if trials is not None:
+            varying.add("batch")
         settings = [
-            {k: v for k, v in x["settings"].items() if k not in ("gpus", "compile")}
-            for x in alternatives
+            {k: v for k, v in x["settings"].items() if k not in varying} for x in alternatives
         ]
         if any(s != settings[0] for s in settings):
-            raise ValueError(
-                "layouts must use the same calibration sample, GPU type and global batch"
+            raise ValueError("layouts have incompatible calibration settings")
+        if trials is not None:
+            best = preferred_layout(alternatives, a.wall_days)
+            info["batch_sweep"] = dict(
+                near_peak=NEAR_PEAK,
+                full_pool_tokens=int(cumulative[-1]),
+                full_pool_proteins=len(order),
             )
-        best = max(
-            alternatives,
-            key=lambda x: (
-                x["proteins"],
-                -max(x["projected_calendar_hours_by_arm"].values()),
-            ),
-        )
+            for trial in trials:
+                trial["selected"] = (
+                    trial["trial"] == "final" and trial["gpus"] == best["settings"]["gpus"]
+                )
+        else:
+            best = max(
+                alternatives,
+                key=lambda x: (
+                    x["proteins"],
+                    -max(x["projected_calendar_hours_by_arm"].values()),
+                ),
+            )
         rows = order[: best["proteins"]]
         info.update(
             kind="production",
@@ -318,6 +392,16 @@ def main():
         root = Path(t) / "pack"
         root.mkdir()
         train = materialize(a.pool, root, rows, info)
+        if trials is not None:
+            write_table(root / "calibration.csv", trials)
+            print(
+                "Chosen GPUs, global batch, compile, updates:",
+                best["settings"]["gpus"],
+                best["settings"]["batch"],
+                best["settings"]["compile"],
+                best["optimizer_updates"],
+                file=sys.stderr,
+            )
         root.rename(a.out)
     print(json.dumps({**info, **train}))
 
