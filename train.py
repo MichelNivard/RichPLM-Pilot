@@ -152,9 +152,9 @@ def main():
         ck = torch.load(latest, map_location="cpu", weights_only=False)
         # A resumed run must keep the objective used for its preceding updates.
         signature["loss_version"] = ck["signature"].setdefault("loss_version", 1)
-        versions = (4, 5, LOSS_VERSION) if data.loss_version >= 4 else (1, 2, 3)
+        versions = (4, 5, 6, LOSS_VERSION) if data.loss_version >= 4 else (1, 2, 3)
         if args.arm in OPTIONAL:
-            versions = (5, LOSS_VERSION)
+            versions = (5, 6, LOSS_VERSION)
         if args.calibration and signature["loss_version"] != data.loss_version:
             raise ValueError("start fresh calibration after changing the objective")
         if signature["loss_version"] not in versions:

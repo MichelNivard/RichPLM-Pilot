@@ -35,13 +35,22 @@ def check_terms():
     target = torch.tensor([15.0, 90.0, 90.0, 20.0, 120.0, 64.0])
     scores = (pred / 10).expm1().log().requires_grad_()
     global_log, long_log, long_linear = pair_errors(scores, target, LOSS_VERSION)
-    expected = (pred.clamp_max(64).log1p() - target.clamp_max(64).log1p()).square()
+    v6, _, _ = pair_errors(scores, target, 6)
+    torch.testing.assert_close(
+        v6, (pred.clamp_max(64).log1p() - target.clamp_max(64).log1p()).square()
+    )
+    expected = (pred.log1p() - target.clamp_max(64).log1p()).square()
     torch.testing.assert_close(global_log, expected)
     torch.testing.assert_close(long_log, (pred.log1p() - target.log1p()).square())
     torch.testing.assert_close(long_linear, (pred - target).square())
-    assert global_log[4] == 0 and long_log[4] > 0 and long_linear[4] > 0
+    assert v6[4] == 0 and global_log[4] > 0 and long_log[4] > 0 and long_linear[4] > 0
     g = torch.autograd.grad(global_log.sum(), scores, retain_graph=True)[0]
-    assert g[1] < 0 and (g[3:] == 0).all()
+    assert g[1] < 0 and (g[3:] > 0).all()
+    # A short-range pair has only the global loss to correct overestimation.
+    high = (torch.tensor([64.0, 100.0, 200.0]) / 10).expm1().log().requires_grad_()
+    penalty, _, _ = pair_errors(high, torch.full_like(high, 8.0), LOSS_VERSION)
+    assert penalty[0] < penalty[1] < penalty[2]
+    assert (torch.autograd.grad(penalty.sum(), high)[0] > 0).all()
     for term in (long_log, long_linear):
         g = torch.autograd.grad(term.sum(), scores, retain_graph=True)[0]
         assert g[3] > 0 and g[4] < 0 and g[5] > 0
@@ -218,5 +227,5 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check_launcher(Path(tmp))
     print(
-        "PASS: global cap, uncapped long-range losses, four arms, matched checkpoints, Slurm gates and reservations"
+        "PASS: global target-only cap, uncapped long-range losses, four arms, matched checkpoints, Slurm gates and reservations"
     )

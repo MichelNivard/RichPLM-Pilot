@@ -22,15 +22,15 @@ CS219 discretizes evolutionary profile columns. Its 219 logits come from a linea
 
 3Di describes the tertiary environment of one residue. Two residues with similar local states can still be far apart. The pair objective asks where sequence-distant residues sit relative to one another. We never feed a ground-truth 3Di token into the encoder, even at unmasked residues. This avoids revealing a masked amino acid through an aligned structural input. A single forward pass on corrupted AA inputs serves all objectives. The native AA remains available at most positions. For both alphabets we compare a fresh frozen-encoder probe to training-fitted global and per-AA majority states.
 
-The pack stores three centered float16 Cα coordinates per residue. Both geometry arms reconstruct every confident unordered pair in each crop using one target map. With $m$ endpoints at pLDDT ≥70, the global set $G$ has $m(m-1)/2$ pairs. The long-range set $R$ is the subset at $|i-j|\geq24$. For raw symmetric head score $z$, use $\hat d=10\,\mathrm{softplus}(z)$ in Å. This gives a positive, unbounded distance with a stable gradient for large scores. Only the global log loss applies $c(x)=\min(x,64)$ to both prediction and target. The two long-range losses use the uncapped values. With distances in Å, the three losses are
+The pack stores three centered float16 Cα coordinates per residue. Both geometry arms reconstruct every confident unordered pair in each crop using one target map. With $m$ endpoints at pLDDT ≥70, the global set $G$ has $m(m-1)/2$ pairs. The long-range set $R$ is the subset at $|i-j|\geq24$. For raw symmetric head score $z$, use $\hat d=10\,\mathrm{softplus}(z)$ in Å. This gives a positive, unbounded distance with a stable gradient for large scores. The global log loss caps only its target at $c(d)=\min(d,64)$. All predictions remain uncapped. The two long-range losses use the uncapped values. With distances in Å, the three losses are
 
 $$
-L_G=\operatorname{mean}_G[(\log(1+c(\hat d))-\log(1+c(d)))^2],
+L_G=\operatorname{mean}_G[(\log(1+\hat d)-\log(1+c(d)))^2],
 \quad L_R=\operatorname{mean}_R[(\log(1+\hat d)-\log(1+d))^2],
 \quad L_{R,\mathrm{linear}}=\operatorname{mean}_R[(\hat d-d)^2]/256.
 $$
 
-Capped pairs remain in the global denominator. When both distances are at least 64 Å their global error is zero. Above 64 Å the global gradient with respect to the prediction is zero even if the true distance is smaller. For pairs in $R$, both long-range gradients still respond to such errors.
+Capped pairs remain in the global denominator. Predictions above 64 Å receive a corrective gradient from the global loss, even for pairs less than 24 residues apart. For true distances above 64 Å, this term pulls predictions toward 64 Å while both long-range terms pull eligible predictions toward the full distance.
 
 Each term averages squared errors within a protein and then averages eligible proteins. When the batch has no eligible protein for a term, that term contributes zero and the coefficients stay fixed. Nearby pairs enter the global term alone. Sequence-distant pairs enter all three terms, even when close in space.
 
@@ -42,7 +42,7 @@ For local checks outside production, `--distance-mode sampled` draws 256 unorder
 
 ## Choosing the linear loss scale
 
-We retained the fixed 1/256 scaling from the v5 audit below. The current audit script uses the v6 global cap.
+We retained the fixed 1/256 scaling from the v5 audit below. The current audit script uses the v7 target-only global cap.
 
 In v5 we measured the Euclidean norm of the gradient of each loss with respect to the final encoder outputs. For each batch, divide the raw long-range Å² norm by the median norm of MLM, 3Di, CS219, global log and long-range log. The median of these eight ratios was 252.1. A fixed 16 Å scale gives a divisor of 256 and a median ratio of 0.985. Relative to the norm of the **sum** of the other five gradients, the scaled gradient ranged from 0.20 to 0.37. These ratios describe the initialization of the joint model on one shard. They do not guarantee balanced gradients during training or measure the effect of each loss on a subsequent optimizer update. A separate 512-token batch from the small smoke-test pack gave a scaled ratio of 4.74 relative to the median individual loss and 0.61 relative to the other five gradients combined. Individual batches can vary substantially.
 

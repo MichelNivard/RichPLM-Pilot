@@ -127,9 +127,10 @@ def pair_errors(scores, target, version, *, probe=False):
         return log_error, log_error, None
     global_error = log_error
     if version >= 6:
-        # log1p is monotone. Clamping both logs at log(65) is equivalent
-        # to clamping both distances at 64 Å, without recomputing logs.
-        global_error = (log_pred.clamp_max(LOG_CAP) - log_true.clamp_max(LOG_CAP)).square()
+        # Only v6 clipped the prediction. Keep its behavior for resumed runs.
+        global_pred = log_pred.clamp_max(LOG_CAP) if version == 6 else log_pred
+        # min(log(1 + d), log(65)) = log(1 + min(d, 64)).
+        global_error = (global_pred - log_true.clamp_max(LOG_CAP)).square()
     return global_error, log_error, (predicted - target).square()
 
 
