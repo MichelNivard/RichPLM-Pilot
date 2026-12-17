@@ -128,7 +128,9 @@ def main():
         arm=sig["arm"],
         position=ck["position"],
         training_stream={
-            k: sig[k] for k in ("pack", "geo", "seed", "batch", "tokens", "compile") if k in sig
+            k: sig[k]
+            for k in ("pack", "geo", "seed", "batch", "tokens", "compile", "compile_mode", "length_group")
+            if k in sig
         },
         catalog=catalog_hash,
         checkpoint=sha256(a.checkpoint),

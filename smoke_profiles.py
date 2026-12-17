@@ -13,11 +13,12 @@ import pyarrow.parquet as pq
 import torch
 
 from batches import Corpus
+from check_scale import measure
 from fetch import sha256
 from model import Preset, ProteinTransformer, load_checkpoint_model
 from objectives import corrupt, profile_kl, profile_weight, step_loss
 import profiles
-from protocol import PROFILE_VERSION
+from protocol import LOSS_VERSION, PROFILE_VERSION
 from smoke import uniref_fixture
 from smoke_sweep import fake_trial
 import sweep
@@ -72,7 +73,7 @@ def gradients(data):
     torch.manual_seed(33)
     model = ProteinTransformer(Preset(16, 1, 2, 32, 4), profiles=True).eval()
     batch = data.get(np.array([0, 1, 2]), True, True, "cpu", want_cs219=True, want_profiles=True)
-    aa, valid, _, _, _, (p, n, s, m) = batch
+    aa, valid, _, _, _, (_, n, _, m) = batch
     assert not n[0].any() and not m[:2].any() and n[1].max() > 1 and not n[~valid].any()
     torch.testing.assert_close(
         profile_weight(torch.tensor([0, 1, 2, 5, 9]), torch.tensor(True)),
@@ -94,17 +95,25 @@ def gradients(data):
         return step_loss(net, x, arm, 7, 0, 16, loss_version=PROFILE_VERSION, shard=shard)
 
     loss, metrics = step(model)
-    terms = (
+    shared = (
         "mlm",
         "3di",
         "cs219",
         "distance_global",
         "distance_long",
-        "distance_long_linear",
-        "aa_profile",
-        "three_di_profile",
     )
-    torch.testing.assert_close(loss, sum(metrics[k] for k in terms) / 8)
+    profile_terms = ("aa_profile", "three_di_profile")
+    terms = shared + profile_terms
+    assert {k for k in metrics if k.startswith("distance_")} == set(shared[-2:])
+    torch.testing.assert_close(loss, sum(metrics[k] for k in terms) / 7)
+    plain_loss, plain = step_loss(model, batch[:5], "joint", 7, 0, 16, loss_version=LOSS_VERSION)
+    assert not set(profile_terms).intersection(plain)
+    torch.testing.assert_close(plain_loss, sum(metrics[k] for k in shared) / 5)
+    for targets, expected in ((batch, terms), (batch[:5], shared)):
+        audit = measure(model, targets, 7)
+        assert set(audit["norms"]) == set(expected)
+        assert audit["coefficient"] == 1 / len(expected)
+        assert audit["joint_norm"] > 0
     assert (
         metrics["aa_profile_labels"] == (n >= 2).sum()
         and metrics["three_di_profile_labels"] == (m >= 2).sum()
@@ -117,11 +126,11 @@ def gradients(data):
         targets[2 * k][i, j] = targets[2 * k][i, j].roll(1)
         _, other = step(model, (*batch[:5], tuple(targets)))
         for name in terms:
-            assert (other[name] != metrics[name]).item() == (name == terms[6 + k])
+            assert (other[name] != metrics[name]).item() == (name == profile_terms[k])
     for arm in ("mlm", "tokens", "distance"):
         _, control = step(model, batch[:5], arm)
         torch.testing.assert_close(control["mlm"], metrics["mlm"])
-        assert not set(terms[-2:]).intersection(control)
+        assert not set(profile_terms).intersection(control)
     _, missing = step(model, (*batch[:5], tuple(torch.zeros_like(x) for x in batch[5])))
     assert missing["aa_profile"] == missing["three_di_profile"] == 0
     # Three real rows split over four ranks, one empty and one entirely unsupported.
@@ -241,6 +250,16 @@ def main():
         assert ck["position"] == base["position"] == resumed["position"]
         assert all(torch.equal(v, again.state_dict()[k]) for k, v in model.state_dict().items())
         assert baseline.aa_profile.weight.grad is None
+        # The older profile model has the same tensor shapes but a different objective.
+        # Its weights remain readable. Optimizer state must not cross this boundary.
+        previous = root / "previous"
+        previous.mkdir()
+        state = torch.load(root / "joint/latest.pt", map_location="cpu", weights_only=True)
+        state["signature"]["loss_version"] = 8
+        torch.save(state, previous / "latest.pt")
+        load_checkpoint_model(previous / "latest.pt", "cpu")
+        err = run("train.py", cal, previous, "--arm", "joint", *common, fail=True)
+        assert "loss protocol differs" in err
         path = companion / "data/part-000000.parquet"
         records[0]["sequence_sha256"] = "0" * 64
         pq.write_table(pa.Table.from_pylist(records), path)

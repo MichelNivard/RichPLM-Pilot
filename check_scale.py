@@ -9,7 +9,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from protocol import LINEAR_MSE_SCALE, LOSS_VERSION, PROFILE_VERSION
+from protocol import BUCKETS, LOSS_VERSION, PROFILE_VERSION
 from batches import Corpus
 from model import Preset, ProteinTransformer
 from objectives import LONG_RANGE, corrupt, full_predictions, pair_errors, protein_mean, profile_kl
@@ -28,20 +28,20 @@ def measure(model, batch, seed):
         ).sum().clamp_min(1)
 
     scores, target, use, sep = full_predictions(model, h, xyz, valid)
-    global_log, long_log, raw = pair_errors(scores, target, LOSS_VERSION)
+    version = PROFILE_VERSION if len(batch) == 6 else LOSS_VERSION
+    global_log, long_log = pair_errors(scores, target, version)
     long = use & (sep >= LONG_RANGE)
     if not long.any():
         raise ValueError("need eligible long-range pairs")
-    terms = dict(
-        mlm=ce(model.aa, aa.masked_fill(~masked, -100)),
-        three_di=ce(model.three_di, ss),
-        cs219=ce(model.cs219, cs),
-        global_log=protein_mean(global_log, use)[0],
-        long_log=protein_mean(long_log, long)[0],
-        raw_A2=protein_mean(raw, long)[0],
-    )
+    terms = {
+        "mlm": ce(model.aa, aa.masked_fill(~masked, -100)),
+        "3di": ce(model.three_di, ss),
+        "cs219": ce(model.cs219, cs),
+        "distance_global": protein_mean(global_log, use)[0],
+        "distance_long": protein_mean(long_log, long)[0],
+    }
     coverage = {}
-    if len(batch) == 6:
+    if version == PROFILE_VERSION:
         aa_prob, aa_depth, di_prob, di_depth = batch[5]
         for name, prob, depth, include in (
             ("aa_profile", aa_prob, aa_depth, valid),
@@ -49,19 +49,22 @@ def measure(model, batch, seed):
         ):
             terms[name], mass, count = profile_kl(getattr(model, name)(h), prob, depth, include)
             coverage[name] = dict(labels=int(count), weight=float(mass))
-    gradients = {
-        name: torch.autograd.grad(value, h, retain_graph=True)[0] for name, value in terms.items()
-    }
-    norms = {key: grad.norm().item() for key, grad in gradients.items()}
-    median = np.median([v for k, v in norms.items() if k != "raw_A2" and v > 0])
+    # Accumulate the vector sum before taking the norm. Individual gradients
+    # can point in different directions even when their norms are similar.
+    total = torch.zeros_like(h)
+    norms = {}
+    for name, value in terms.items():
+        grad = torch.autograd.grad(value, h, retain_graph=True)[0]
+        total.add_(grad)
+        norms[name] = grad.norm().item()
     return dict(
         n=len(aa),
         residues=int(valid.sum()),
+        loss_version=version,
+        coefficient=1 / len(terms),
         norms=norms,
+        joint_norm=total.norm().item() / len(terms),
         profile_coverage=coverage,
-        raw_vs_typical=norms["raw_A2"] / median,
-        raw_vs_rest=norms["raw_A2"]
-        / sum(v for k, v in gradients.items() if k != "raw_A2").norm().item(),
     )
 
 
@@ -83,7 +86,7 @@ def main():
     seen = defaultdict(int)
     results = []
     for step, rows in enumerate(data.batches(7, 0, args.padded_tokens)):
-        upper = next(n for n in (64, 128, 192, 256, 384, 512) if n >= data.length[rows].max())
+        upper = next(n for n in BUCKETS if n >= data.length[rows].max())
         if seen[upper] >= args.per_bin or len(rows) < args.padded_tokens // upper:
             continue
         batch = data.get(rows, True, True, "cpu", want_cs219=True, want_profiles=profiles)
@@ -91,16 +94,21 @@ def main():
         seen[upper] += 1
         results.append(result)
         print(json.dumps(dict(bucket=upper, **result)), flush=True)
-        if len(results) == 6 * args.per_bin or len(results) == args.max_batches:
+        if len(results) == len(BUCKETS) * args.per_bin or len(results) == args.max_batches:
             break
     if not results:
         raise ValueError("no full batches for this audit")
-    ratios = np.array([r["raw_vs_typical"] for r in results])
-    print("Median raw-to-typical gradient ratio", np.median(ratios))
-    print("Median scaled-to-typical gradient ratio", np.median(ratios * LINEAR_MSE_SCALE))
     print(
-        "Largest scaled-to-combined ratio",
-        max(r["raw_vs_rest"] for r in results) * LINEAR_MSE_SCALE,
+        json.dumps(
+            {
+                "batches": len(results),
+                "median_norms": {
+                    name: float(np.median([r["norms"][name] for r in results]))
+                    for name in results[0]["norms"]
+                },
+                "median_joint_norm": float(np.median([r["joint_norm"] for r in results])),
+            }
+        )
     )
 
 

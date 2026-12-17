@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from fetch import sha256
-from protocol import LOSS_VERSION, OPTIONAL, PRIMARY, PROFILE_VERSION
+from protocol import LENGTH_GROUP, LOSS_VERSION, OPTIONAL, PRIMARY, PROFILE_VERSION, compile_mode
 
 LIMIT = 200  # GPU-hours per prerequisite, inclusive
 
@@ -93,10 +93,16 @@ def verify_finals(pack, geo, runs, arms):
         seed=7,
         tokens=split["tokens"],
         loss_version=version,
+        length_group=LENGTH_GROUP,
         preset=Preset().to_dict(),
     )
     if options.get("compile"):
         expected["compile"] = True
+    blocks = compile_mode(options["gpu"], options.get("compile", False)) == "blocks"
+    if options.get("compile_mode") != ("blocks" if blocks else None):
+        raise ValueError("production compiler path differs from calibration")
+    if blocks:
+        expected["compile_mode"] = "blocks"
     if options.get("gpus", 1) > 1:
         expected["world_size"] = options["gpus"]
     position = None

@@ -162,7 +162,7 @@ wc -l < "$RUNS/jobs"
             sweep.stage(logs, cal, geo, 1, True)
             scan = sweep.read(logs / "scan/done.json")
             assert sum(r["status"] == "oom" for r in scan) == 2
-            assert not any(r["per_gpu"] == 131072 for r in scan)
+            assert not any(r["per_gpu"] > 65536 for r in scan)
             assert sum(r["status"] == "low_headroom" for r in scan) == 2
             assert sweep.choose(scan)["per_gpu"] == 16384 and sweep.choose(scan)["compile"]
             for g in (1, 2):

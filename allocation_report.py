@@ -240,7 +240,7 @@ def main():
     joint_label = "Sequence + structure"
     if signature.get("loss_version", 1) >= 4:
         joint_label += " + CS219"
-    if signature.get("loss_version") == PROFILE_VERSION:
+    if signature.get("loss_version") in (8, PROFILE_VERSION):
         joint_label += " + profiles"
     joint_label = {"distance": "Sequence + distances", "tokens": "Sequence + 3Di + CS219"}.get(
         args.arm, joint_label
@@ -260,7 +260,7 @@ def main():
         "Both encoders received identical corrupted validation sequences. The denominator is all selected residues pooled across proteins. Pointwise intervals resample paired proteins and are conditional on this training seed.",
         "",
     ]
-    if args.arm == "joint" and signature.get("loss_version") == PROFILE_VERSION:
+    if args.arm == "joint" and signature.get("loss_version") in (8, PROFILE_VERSION):
         text += [
             "The joint model also predicted the full AA and 3Di distributions across aligned cluster members at supported sites, including visible amino acids. The comparison measures the combined training recipe. It cannot isolate the contribution of either profile.",
             "",

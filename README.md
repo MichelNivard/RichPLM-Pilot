@@ -2,6 +2,14 @@
 
 Does a protein language model learn more from the same sequences when it also predicts how sequence and structure vary among related proteins? Two 114M-parameter encoders start with the same weights and see exactly the same corrupted amino-acid sequences. Both learn to recover masked amino acids. The joint model also learns 3Di, CS219, Cα distances and two full evolutionary profiles. Only the amino-acid sequence is needed at inference.
 
+## Running on Anvil
+
+Budget **1,000 GPU-hours** across calibration (20), training (800), evaluation (120) and recovery (60). Start with [calibration](#3-find-the-batch-size-that-fits-and-the-batch-size-that-runs-fastest) if you already have a compatible calibration pack. The full workflow starts at step 1. Submitting the training pair is a separate action in step 5.
+
+Use **BF16** for both arms. At 147,456 padded tokens per update on a single H200, [compiled BF16](https://huggingface.co/MichelNivard/RichPLM-5M-H200-147k) reached 2.592048 nats per masked residue after 5M proteins. FP8 reached 2.599959 with 16.1% higher throughput. This was an MLM-only comparison. The cluster sweep measures both arms on the allocated GPUs before freezing production settings.
+
+The [Anvil architecture guide](https://docs.rcac.purdue.edu/userguides/anvil/architecture/) lists four 80 GB H100s per Anvil AI node. The launcher defaults to `ai`. If your allocation provides H200s on another partition, set `ANVIL_PARTITION` to that partition throughout the run. Check `showpartitions`, `sfeatures` and `mybalance` on the login node. The training code uses the GPU model detected on the compute node.
+
 ## What the profiles teach
 
 Imagine a leucine that is visible to the model. At one site almost every aligned sequence has leucine. At another, leucine accounts for 55% of the weighted observations, isoleucine 30% and valine 15%. Copying the input misses the 45% probability on other residues. **Both profile heads predict all 20 probabilities at every supported position, including visible and conserved sites.** MLM keeps its original corruption and prediction task.
@@ -17,21 +25,19 @@ All arms learn masked amino acids. The optional arms test the distance objective
 | Arm | Active terms | Weight per term | Launch condition |
 |---|---|---:|---|
 | `mlm` | MLM | 1 | Primary |
-| `joint` | MLM, 3Di, CS219, AA profile, 3Di profile and all three distance losses | 1/8 | Primary |
-| `distance` | MLM and all three distance losses | 1/4 | Both primary runs finish in ≤200 GPU-hours **each** |
+| `joint` with profiles (v10) | MLM, 3Di, CS219, both log-distance terms and both profiles | 1/7 | Primary when the pack includes profiles |
+| `joint` without profiles (v9) | MLM, 3Di, CS219 and both log-distance terms | 1/5 | Primary when the pack omits profiles |
+| `distance` | MLM and both log-distance terms | 1/3 | Both primary runs finish in ≤200 GPU-hours **each** |
 | `tokens` | MLM, 3Di and CS219 | 1/3 | All three earlier runs finish in ≤200 GPU-hours **each** |
 
-MLM selects 15% of positions for mask/random/keep corruption. The 3Di and CS219 heads predict all defined states. The distance head predicts a single symmetric Cα map per crop. The global log-distance target keeps its 64 Å cap. Predictions remain uncapped. Both long-range losses use the original distances.
+MLM selects 15% of positions for mask/random/keep corruption. The 3Di and CS219 heads predict all defined states. The distance head predicts a single symmetric Cα map per crop. The global log-distance target keeps its 64 Å cap. Predictions remain uncapped. The long-range log-distance target uses the original distance.
 
 | Distance term | Squared error | Eligible pairs |
 |---|---|---|
 | `distance_global` | (log(1 + predicted Å) − log(1 + min(true Å, 64)))² | Every confident pair with i < j |
 | `distance_long` | (log(1 + predicted Å) − log(1 + true Å))² | Sequence separation ≥24 |
-| `distance_long_linear` | (predicted Å − true Å)² / 256 | Sequence separation ≥24 |
 
-For a true distance of 8 Å, predicting 100 Å incurs a larger global penalty than predicting 64 Å. For a true distance of 120 Å, the global target is 64 Å. Both long-range terms use 120 Å when the residues are at least 24 positions apart. All three terms reuse the same distance map. They average within a crop and then over eligible crops. A 16 Å miss contributes 1 to the linear loss, a 32 Å miss contributes 4, and an 80 Å miss contributes 25. Large errors keep growing without a cutoff.
-
-**Why divide by 256?** In the v5 audit of eight real batches at initialization, the raw Å² gradient at the encoder output was about 252 times the typical individual gradient across the other five losses (median of within-batch ratios). Dividing by 16² put that ratio near 1. We freeze the same divisor for `joint` and `distance`. It adds one scalar multiplication and requires no extra backward pass during training. The logs show both `distance_long_mse_A2` (raw) and `distance_long_linear` (scaled). The balance can shift during training. Check validation MLM and the close-pair bias in step 5. [Gradient audit](EXPERIMENT.md#choosing-the-linear-loss-scale)
+For a true distance of 120 Å between positions at least 24 residues apart, the two terms use targets of 64 Å and 120 Å respectively. Each term averages over eligible pairs within each crop and then over eligible crops. The previous long-range loss in linear distance units has been removed from every training path. [Matched A100 results and H200 precision comparison](EXPERIMENT.md#evidence-from-the-5m-runs)
 
 **Profile reliability.** For each alphabet, use the per-residue contributor count from `aa_support` or `three_di_support`. Zero or one contributor gets weight zero. Otherwise the weight is `(n - 1) / (n + 3)`. Support of 2, 5 and 17 gives weights 0.20, 0.50 and 0.80. Each head averages forward KL divergence in nats using the sum of its own weights across the global batch. When no eligible labels exist its term contributes zero, with the other coefficients unchanged. The relative weights give better-supported columns more say. They never remove a protein from the cohort. Whole-protein `n_members` and `n_matched` check the upper bounds on support.
 
@@ -39,9 +45,11 @@ The stored profiles are Henikoff-weighted probabilities with the representative 
 
 **The same backbone in every arm.** All runs instantiate the same 16-layer, 768-wide bidirectional Transformer, including all heads. Each layer has 12 full attention heads and a 3,072-wide feed-forward network, with pre-layer normalization, learned positions and a single residual stream. The control activates only the amino-acid classifier. The joint arm activates all objectives from the first update.
 
-All arms make one pass over the same frozen training proteins, crops, batches and amino-acid masks. Slurm time limits govern checkpointing. Of 1,000 H100-hours, 20 cover calibration, up to 800 cover training across all arms, 120 cover evaluation and 60 remain for recovery. Step 7 produces the validation MLM curves, paired external benchmarks and optional GPU-hour table. [Experiment design and original repo review](EXPERIMENT.md)
+Every arm makes one pass over the same frozen training proteins, crops, batches and amino-acid masks. Slurm time limits govern checkpointing. Step 7 produces the validation MLM curves, paired external benchmarks and optional GPU-hour table.
 
-**Upgrading to v8.** Start with fresh pool, screen, calibration, production and run directories. You can reuse verified base Parquet downloads. The new pool stores join keys for all splits. Supplying `--profiles` to both cohort commands enables v8. The older six-term v7 experiment remains available by omitting the companion download and both profile arguments, using separate paths. A v7 calibration or checkpoint cannot seed a v8 run. Use the original pack to resume earlier jobs.
+**Select one joint recipe per experiment.** The commands below use v10. For v9, change the directory suffix from `-v10` to `-v9` throughout, skip `python profiles.py` and omit `--profiles "$profiles"` in both calibration and production pack commands. In the [5M A100 comparison](https://huggingface.co/MichelNivard/RichPLM-Pilot-5M-PSSM-no-linear), adding the two profiles to the five terms changed validation loss by +0.00153 nats (paired 95% interval −0.00083 to +0.00398). The incremental benefit was uncertain at that endpoint. Choose the protocol before calibration.
+
+**Upgrading an existing experiment.** Reuse verified Parquet files, compatible candidate pools, screens and calibration input packs for unchanged sources and settings. Profile joins need a pool with the profile keys for all splits. Start fresh calibration measurements, build a new production manifest and use a new run directory. Older UniRef30 objectives cannot be resumed under v9 or v10. Use the original code and files for historical runs.
 
 ## 1. Prepare the external tests and candidate pool on CPU
 
@@ -56,13 +64,13 @@ python -m pip install -r requirements-prep.txt -r requirements-external.txt
 mmseqs version
 
 revision=c64a42115b909f2b8b100c0d8c72cdf97f54c886
-work=$PWD/work/$revision-v8
+work=$PWD/work/$revision-v10
 catalog=$work/benchmarks
 pool=$work/pool
 profiles=$work/profiles
 screen=$work/screen
 cal=$work/calibration-pack
-runs=$PWD/runs/$revision-v8
+runs=$PWD/runs/$revision-v10
 mkdir -p "$runs"
 python benchmarks.py "$work/downloads" "$catalog"
 python uniref.py "$PWD/work/parquet" "$pool" --revision "$revision"
@@ -99,16 +107,17 @@ python -m venv --system-site-packages .venv
 source .venv/bin/activate
 python -m pip install -r requirements-train.txt -r requirements-external.txt
 account=YOUR_SLURM_ACCOUNT
-unset LAYOUTS
+export ANVIL_PARTITION="${ANVIL_PARTITION:-ai}"
+unset LAYOUTS PADDED_TOKENS
 bash submit.sh calibrate "$account" "$cal" "$calgeo" "$runs"
 squeue -u "$USER"
 ```
 
-To check initial gradient magnitudes on the CPU, optionally run `python check_scale.py "$cal" --padded-tokens 1024` in the training environment before submission. The joint calibration includes both profile losses and their data transfers. MLM reads no profile payloads.
+To check initial gradient magnitudes on the CPU, optionally run `python check_scale.py "$cal" --padded-tokens 1024` in the training environment before submission. With v10, joint calibration includes both profile losses and their data transfers. MLM reads no profile payloads.
 
-This submits **only the four calibration jobs**. The single-GPU scan runs first. The three confirmation jobs can start independently after it succeeds. A fresh `$runs/calibrate` directory prevents a second submission from spending the budget again. Setting `LAYOUTS` explicitly opts into the older fixed-batch comparison.
+This submits **only the four calibration jobs**. The single-GPU scan runs first. The three confirmation jobs can start independently after it succeeds. A fresh `$runs/calibrate` directory prevents a second submission from spending the budget again. Setting `LAYOUTS` explicitly opts into the fixed-batch comparison described below.
 
-| Job | H100s | Maximum wall minutes | Maximum GPU-minutes |
+| Job | GPUs | Maximum wall minutes | Maximum GPU-minutes |
 |---|---:|---:|---:|
 | Scan joint training in eager and compiled modes | 1 | 210 | 210 |
 | Confirm the selected batch on joint and MLM | 1 | 90 | 90 |
@@ -116,11 +125,11 @@ This submits **only the four calibration jobs**. The single-GPU scan runs first.
 | Test scaling and confirm both arms | 4 | 130 | 520 |
 | **Total** | | | **1,080 (18 GPU-hours)** |
 
-Two of the 20 H100-hours stay in reserve. Jobs exit when their trials finish. The launcher records job IDs, GPU counts and wall minutes in `$runs/calibrate/submissions.tsv`.
+Two of the 20 calibration GPU-hours stay in reserve. Jobs exit when their trials finish. The launcher records job IDs, GPU counts and wall minutes in `$runs/calibrate/submissions.tsv`.
 
-1. **Find what fits.** The joint arm tries 4,096, 8,192, 16,384, 32,768, 65,536 and 131,072 padded tokens **per GPU** in each mode. Each trial starts a fresh process. Two batches of real 512-residue crops stress memory, including a second update with AdamW state allocated. A CUDA out-of-memory error ends the search for larger batches in that mode. Other failures are reported separately.
-2. **Find what runs fastest.** Each screening trial has a 15-minute slot. After the first ten steps, measure actual residues processed per second on the usual mix of lengths, excluding padding. Require at least 60 seconds of measurements and peak PyTorch reserved memory ≤90% of device capacity on every GPU. The margin leaves room for variation and memory used outside PyTorch. The largest tested batch is a lower bound on what fits if the scan never exhausts memory.
-3. **Check scaling and confirm.** For each mode, the two- and four-GPU jobs test up to two safe sizes from the scan, including the size nearest to preserving the single-GPU global batch. For each GPU count, choose the smallest global batch reaching at least 95% of the best safe joint throughput per GPU. Repeat it separately for joint and MLM, allowing 44 minutes per arm on one GPU and 29 minutes per arm on two or four. All slots include startup. Calibration weights are discarded.
+1. **Find what fits.** The joint arm tries 4,096, 8,192, 16,384, 32,768, 65,536, 98,304 and 147,456 padded tokens **per GPU** in each mode. Each trial starts a fresh process. Two batches of real 512-residue crops stress memory, including a second update with AdamW state allocated. A CUDA out-of-memory error ends the search for larger batches in that mode. Other failures are reported separately.
+2. **Find what runs fastest.** The single-GPU scan budgets 14 minutes per trial. After the first ten steps, measure actual residues processed per second on the usual mix of lengths, excluding padding. Require at least 60 seconds of measurements and peak PyTorch reserved memory ≤90% of device capacity on every GPU. The margin leaves room for variation and memory used outside PyTorch. The largest tested batch is a lower bound on what fits if the scan never exhausts memory.
+3. **Check scaling and confirm.** For each mode, the two- and four-GPU jobs test up to two safe sizes from the scan, including the size nearest to preserving the single-GPU global batch. For each GPU count, consider settings reaching at least 95% of the best safe joint throughput per GPU. On H200, prefer compiled BF16 at 147,456 padded tokens per GPU if it qualifies. Otherwise prefer the smallest qualifying global batch. Confirm the selected setting separately for joint and MLM, allowing 44 minutes per arm on one GPU and 29 minutes per arm on two or four. All slots include startup. Calibration weights are discarded.
 
 When all four jobs have finished, run the report.
 
@@ -130,17 +139,21 @@ python sweep.py report "$runs/calibrate"
 
 The report shows the largest completed batch, largest batch with 10% memory headroom and fastest safe batch for each single-GPU mode. It also lists the confirmed pairs. Open `$runs/calibrate/trials.csv` for per-GPU and global batch sizes, throughput, peak memory, startup estimates and failed attempts. If a stage fails, check its own `trials.csv` and the trial's `train.log`. Step 4 requires all stages to finish and at least one configuration to pass on both arms. Check billed time before scheduling any retries.
 
-**Training uses native PyTorch.** Both arms use CUDA BF16 autocast, fused AdamW, length buckets and DistributedDataParallel with NCCL for multi-GPU jobs. The compiled trials use [torch.compile](https://docs.pytorch.org/docs/stable/generated/torch.compile.html) on the shared encoder. Heads, distance losses, distributed reductions and evaluation stay in eager mode. Use the same PyTorch and CUDA environment for calibration and production.
+**Training uses native PyTorch.** Both arms use CUDA BF16 autocast, fused AdamW and, for multi-GPU jobs, DistributedDataParallel with NCCL. Within each length bucket the trainer groups training examples into 16-residue bands to reduce padding, with shuffled batch order and randomized partial batches. Validation retains the original grouping and fixed masks. On H100 and H200, compiled trials use [torch.compile](https://docs.pytorch.org/docs/stable/generated/torch.compile.html) with dynamic shapes for the repeated transformer blocks. Attention uses PyTorch scaled dot-product attention. Heads, losses, distributed reductions and evaluation stay eager. Production follows the calibration manifest. Keep the PyTorch and CUDA environment consistent.
 
-**Anvil wall time and billing.** The `ai` partition offers up to 48 hours per job on shared nodes containing four 80 GB H100s each. One H100 is a valid request. The launcher reserves six CPU cores and 48 GB host memory per GPU. Both arms are independent and can run concurrently. At the full 400 GPU-hours **per arm**, their overlapping training times would be:
+**Interpreting the batch size.** In `train.py` and the production manifest, the token budget is global. For example, 147,456 tokens per GPU across two GPUs is 294,912 per update. A local run without a production plan or calibration flag defaults to compiled BF16 at 147,456 tokens per H200. For other hardware the unplanned batch defaults to 98,304 global tokens and eager execution. Use `--padded-tokens` and `--compile` or `--no-compile` to override those local settings. Production enforces the measured GPU model, GPU count, batch size and compilation setting.
 
-| H100s per arm | GPUs in use if both run | Running time per arm at 400 GPU-hours | Reservations per arm at the 48 h limit |
+**Fixed-batch alternative.** To reproduce a known configuration in a fresh run directory, replace `unset LAYOUTS PADDED_TOKENS` above with `export LAYOUTS="1 1-compiled" PADDED_TOKENS=32768`. A plain GPU count selects eager execution and the `-compiled` suffix selects compiled execution. The batch size is global, shared across the requested layouts. With `PADDED_TOKENS` unset, the fixed-batch Slurm path uses 147,456 tokens on H200, 32,768 on H100 and 8,192 on other GPUs. This path skips the automatic memory scan. It can reserve the full 20 calibration GPU-hours. Keep `LAYOUTS` unset for the recommended sweep.
+
+**Anvil wall time and billing.** The launcher requests six CPU cores and 48 GB host memory per GPU. The two primary jobs can run concurrently. At the full 400 GPU-hours per arm and a 48-hour job limit, the reservations are as follows.
+
+| GPUs per arm | GPUs in use if both run | Running time per arm at 400 GPU-hours | Reservations per arm at the 48 h limit |
 |---:|---:|---:|---|
 | 1 | 2 | 400 h (16 d 16 h) | 8 × 48 h + 16 h |
 | 2 | 4 | 200 h (8 d 8 h) | 4 × 48 h + 8 h |
 | 4 | 8 | 100 h (4 d 4 h) | 2 × 48 h + 4 h |
 
-These times exclude queue waits. Larger requests may wait longer and can process fewer residues per billed GPU-hour. A two-GPU job per arm uses four GPUs across the experiment when both run. Slurm chooses their placement. ACCESS reported a 91.1-hour average wait across the partition for the 30 days through 8 December 2026. That mix of jobs gives no layout-specific queue guarantee. Check current scheduling estimates for your jobs and set a queue-delay assumption in step 4. [ACCESS queue and wait trends](https://support.access-ci.org/documentation/resources/anvil-ai) · [Purdue Anvil partitions and GPU accounting](https://docs.rcac.purdue.edu/userguides/anvil/jobs/) · [Purdue single-GPU example](https://rcac-docs.s3-hosted.rcac.purdue.edu/assets/pdfs/lifesciences/RCAC-slurm-quick-reference.pdf)
+These times exclude queue waits. Larger requests may wait longer and can process fewer residues per billed GPU-hour. Slurm chooses job placement. Check the [partition limits and accounting rules](https://docs.rcac.purdue.edu/userguides/anvil/jobs/) and set a queue-delay assumption in step 4 if needed. When starting a new shell, restore the same partition and account.
 
 ```bash
 squeue --start -u "$USER"
@@ -170,7 +183,7 @@ PYCODE
 
 For each confirmed configuration, the planner takes the **slower arm's nonpadding residues per GPU-second**. It selects the smallest global batch within 5% of the best rate, breaking ties by shorter projected calendar time. This preserves more optimizer updates when larger batches give little extra speed. With `--wall-days`, it first keeps the configurations that fit the largest shared cohort before the deadline.
 
-For the chosen configuration, each arm has a 400 GPU-hour ceiling. The planner reserves the observed startup overhead for each segment and discounts steady throughput by 10%. The smaller residue budget determines how many proteins fit in one pass, up to the whole eligible pool. All arms inherit the same frozen rows, global batch, GPU count and compilation setting.
+For the chosen configuration, each arm has a 400 GPU-hour ceiling. The planner reserves the observed startup overhead for each segment and discounts steady throughput by 10%. The slower arm limits how many proteins fit in one pass, up to the whole eligible pool. All arms inherit the same frozen rows, global batch, GPU count and compilation setting.
 
 Check `$pack/calibration.csv` for the two selected rows and projected cost of processing the full eligible pool. The production `manifest.json` records the selected cohort, exact number of optimizer updates per pass, rates and projected hours for each confirmed alternative. Projections exclude evaluation.
 
@@ -183,26 +196,26 @@ python cohort.py "$pool" "$screen" "$pack" --calibration "$runs/calibrate" --pro
 
 The planner accounts for each queue entry and can reduce the cohort equally for both arms if the deadline binds. Use `--chunk-hours 24` if shorter requests get better backfill on your allocation. The launcher reads the chosen segment length and GPU count from the manifest. For a sensitivity analysis use a fresh output directory for each candidate plan.
 
-**Preparing on a workstation.** Use the same code revision on both machines. Transfer the calibration pack including its geometry before step 3. Return the sweep records and throughput logs to the workstation. Transfer the finished production pack, external catalog and EC baseline before step 5. Only the preparation machine needs the candidate pool and Parquet cache. Example commands from the workstation, after replacing the destination:
+**Preparing on a workstation.** Use the same code revision on both machines. Transfer the calibration pack including its geometry before step 3. Return the sweep records and throughput logs to the workstation. Transfer the finished production pack, external catalog and EC baseline before step 5. Only the preparation machine needs the candidate pool and Parquet cache. Replace the destination in the following workstation commands.
 
 ```bash
 server=USER@CLUSTER
 project=/path/to/shared/RichPLM-Pilot
-ssh "$server" "mkdir -p '$project/work/$revision-v8' '$project/runs/$revision-v8'"
+ssh "$server" "mkdir -p '$project/work/$revision-v10' '$project/runs/$revision-v10'"
 git archive HEAD | ssh "$server" "tar -x -C '$project'"
-rsync -a --partial --exclude=identity.sqlite "$cal" "$server:$project/work/$revision-v8/"
+rsync -a --partial --exclude=identity.sqlite "$cal" "$server:$project/work/$revision-v10/"
 # After calibration on the server:
-rsync -a --include='*/' --include=sweep.json --include=done.json --include=trials.csv --include=submissions.tsv --include=layouts.txt --include=calibration.json --include=steps.jsonl --exclude='*' "$server:$project/runs/$revision-v8/calibrate/" "$runs/calibrate/"
+rsync -a --include='*/' --include=sweep.json --include=done.json --include=trials.csv --include=submissions.tsv --include=layouts.txt --include=calibration.json --include=steps.jsonl --exclude='*' "$server:$project/runs/$revision-v10/calibrate/" "$runs/calibrate/"
 # After step 4 on the workstation:
-rsync -a --partial --exclude=identity.sqlite "$pack" "$catalog" "$server:$project/work/$revision-v8/"
-rsync -a "$runs/ec-sequence.json" "$server:$project/runs/$revision-v8/"
+rsync -a --partial --exclude=identity.sqlite "$pack" "$catalog" "$server:$project/work/$revision-v10/"
+rsync -a "$runs/ec-sequence.json" "$server:$project/runs/$revision-v10/"
 ```
 
 In a new server shell, set the same `revision` and Slurm `account` as above, then restore the paths from the project root.
 
 ```bash
-work=$PWD/work/$revision-v8
-runs=$PWD/runs/$revision-v8
+work=$PWD/work/$revision-v10
+runs=$PWD/runs/$revision-v10
 catalog=$work/benchmarks
 cal=$work/calibration-pack
 calgeo=$cal/geometry
@@ -252,9 +265,9 @@ On two or four GPUs, PyTorch distributes complete proteins from one logical mini
 
 The per-arm file `$runs/train/ARM/submissions.tsv` lists job IDs, GPU counts and wall minutes. A failed segment blocks its successors. Check its Slurm log, `latest.pt` and billed hours before recovery. If production finishes early you can cancel the remaining pending segments belonging to that arm. Slurm will otherwise start them and the launcher exits immediately. The allocation report compares the two arms on validation masked-AA loss. The long-range contact probe at L/5 remains the structural endpoint.
 
-**Does the AA head learn more than copying?** In `$runs/valid/joint/summary.json`, see `native_profiles.aa_visible`. On unselected visible sites the target alternative mass is one minus the profile probability on the representative amino acid. Compare the model's weighted mean absolute error (`model_mae`) with always predicting zero alternative mass (`copy_mae`). Lower is better. Also check the signed difference between predicted and true mean alternative mass. The two `kl_nats` fields score the full 20-state distributions at all eligible positions. A missing diagnostic means the held-out split had no support for it. These are joint-head diagnostics. The matched validation curves still use only MLM.
+**Does the AA profile head learn more than copying?** For v10, see `native_profiles.aa_visible` in `$runs/valid/joint/summary.json`. On unselected visible sites the target alternative mass is one minus the profile probability on the representative amino acid. Compare the model's weighted mean absolute error (`model_mae`) with always predicting zero alternative mass (`copy_mae`). Lower is better. Also check the signed difference between predicted and true mean alternative mass. The two `kl_nats` fields score the full 20-state distributions at all eligible positions. A missing diagnostic means the held-out split had no support for it. These are joint-head diagnostics. The matched validation curves still use only MLM.
 
-**Reading the auxiliary results.** Training logs record `aa_profile` and `three_di_profile` KL, each with `_labels` and `_weight` counts, plus `cs219` and `cs219_labels` alongside `3di` and `3di_labels`. Internal evaluation fits fresh linear 3Di and CS219 probes to each frozen encoder. The per-arm `summary.json` reports macro accuracies, a global majority baseline, an amino-acid lookup fitted on training labels and the gain over that lookup for each alphabet. `compare.py` reports paired intervals for the probes. On a first-shard diagnostic, amino-acid identity alone predicted the CS219 state with 69.3% mean per-protein accuracy. The gain over that baseline helps assess what context adds. [Diagnostic details](EXPERIMENT.md#verification-on-uniref30afdb)
+**Reading the auxiliary results.** With profiles, joint training logs record `aa_profile` and `three_di_profile` KL, each with `_labels` and `_weight` counts, plus `cs219` and `cs219_labels` alongside `3di` and `3di_labels`. Internal evaluation fits fresh linear 3Di and CS219 probes to each frozen encoder. The per-arm `summary.json` reports macro accuracies, a global majority baseline, an amino-acid lookup fitted on training labels and the gain over that lookup for each alphabet. `compare.py` reports paired intervals for the probes. On a first-shard diagnostic, amino-acid identity alone predicted the CS219 state with 69.3% mean per-protein accuracy. The gain over that baseline helps assess what context adds. [Diagnostic details](EXPERIMENT.md#verification-on-uniref30afdb)
 
 The allocation curves compare only validation MLM loss.
 
@@ -277,7 +290,7 @@ bash submit.sh external "$account" "$pack" "$geo" "$runs"
 
 **ProteinGym coverage.** The catalog audits all 217 published substitution assays and all 696,311 measured single substitutions. Its scoring panel contains 145 human, other eukaryotic and selected microbial assays. It excludes viral, selected host-interaction and other out-of-panel assays. The full-context panel contains 113 assays and 271,730 measurements, including 23 activity assays. Another 20 assays use a single window covering all assayed sites, and 12 use multiple windows. Both arms use identical wild-type context. Each masked position is evaluated once per sequence/window within an arm and supplies all measured alternatives. The saved results are aggregate assay correlations. `assays.tsv` gives the eligibility decision and length for every assay.
 
-**Embedding coverage.** Training and test proteins with noncanonical residues are counted separately in the catalog manifest. The canonical EC test set has 391 proteins, the HPA test set has 1,717, and TAPE has 718 fold-holdout examples. Exact copies of a task's test sequences are removed from its labelled reference set. Longer proteins are tiled with overlapping context and each residue is counted once when pooling. Full-context and windowed results are reported separately. Embeddings are cached by checkpoint and catalog. Completed blocks survive interruption. H100 inference uses bfloat16 weights, and CPU inference uses float32. These readouts measure transfer to held-out labels. A gain in experimental stability can still reflect better learned structure.
+**Embedding coverage.** Training and test proteins with noncanonical residues are counted separately in the catalog manifest. The canonical EC test set has 391 proteins, the HPA test set has 1,717, and TAPE has 718 fold-holdout examples. Exact copies of a task's test sequences are removed from its labelled reference set. Longer proteins are tiled with overlapping context and each residue is counted once when pooling. Full-context and windowed results are reported separately. Embeddings are cached by checkpoint and catalog. Completed blocks survive interruption. External inference uses bfloat16 weights on compatible CUDA devices and float32 on CPU. These readouts measure transfer to held-out labels. A gain in experimental stability can still reflect better learned structure.
 
 ## 7. Build the allocation report
 
@@ -299,7 +312,7 @@ Open `$runs/allocation-report/report.md`. Its first figure plots validation mask
 | `external_results.csv` | Both final scores, joint-minus-sequence-only difference, paired interval and scorable counts by benchmark and group |
 | `dms_paired.json`, `ec_paired.json`, `loc_paired.json`, `tape_paired.json` | Full scored-panel breakdown, including localization classes and length/context strata |
 
-The interim report goes to `$runs/allocation-curves/` and includes shared exposures available so far. Curves use validation data only. Training losses in `steps.jsonl` remain useful to diagnose optimization. A completed run from an earlier revision with final `valid/` evaluations can produce the final validation point; historical intermediate weights are needed to reconstruct a trajectory.
+The interim report goes to `$runs/allocation-curves/` and includes shared exposures available so far. Curves use validation data only. Training losses in `steps.jsonl` remain useful to diagnose optimization. A completed run with only final `valid/` evaluations supplies the final validation point. Reconstructing its trajectory requires the intermediate weights.
 
 To include actual training GPU-hours, export Slurm accounting after the training jobs have ended, including cancelling any unused pending continuation jobs. The report uses elapsed time and allocated GPU count for the job IDs in both training ledgers. Queue waits, calibration and separately submitted evaluation jobs are outside the training totals.
 
@@ -315,12 +328,26 @@ done
 
 Optional reports go to `allocation-report-distance/` and `allocation-report-tokens/`. Each uses the same MLM reference. You can also use `--arm distance` or `--arm tokens` with `--curves-only`.
 
-**Offline checks.** With both requirement sets, `requirements-external.txt` and MMseqs2 installed, run `python smoke_profiles.py`, `python smoke_sweep.py`, `python smoke_v5.py`, `python smoke.py`, `python smoke_external.py` and `python smoke_parallel.py`. The external test uses a small fixture and explicitly simulated throughput to exercise holdout screening, cohort sizing and all four comparisons.
+## Offline checks
+
+With the preparation, training and external requirements installed, run the following CPU checks. The external test also needs MMseqs2 on PATH. It uses a small fixture and simulated throughput to exercise the screen, cohort sizing and four comparisons.
+
+```bash
+python -m unittest discover -v
+python smoke_profiles.py
+python smoke_sweep.py
+python smoke_v5.py
+python smoke.py
+python smoke_external.py
+python smoke_parallel.py --math-only
+```
+
+Where local process-group sockets are available, run `python smoke_parallel.py` without `--math-only` for the two-process Gloo test. Check actual GPU memory, compilation and NCCL scaling during calibration.
 
 ## Data attribution
 
 The [profile dataset card](https://huggingface.co/datasets/MichelNivard/uniref30-evolutionary-profiles) describes the alignment projection, Henikoff weights, quantization and CC BY-SA 4.0 attribution. The [UniRef30–AFDB dataset card](https://huggingface.co/datasets/MichelNivard/uniref30-afdb-3di-cs219-ca) lists CC BY-SA 4.0, source licences, citations and the precision of the Foldcomp-derived coordinates and confidence scores. Cite UniClust/UniRef30, HH-suite, AlphaFold DB, Foldcomp and Foldseek. [Purdue Anvil AI](https://support.access-ci.org/documentation/resources/anvil-ai)
 
-For historical runs, `prepare.py` and `pack.py` retain the [ProstT5 paired records](https://huggingface.co/datasets/Rostlab/ProstT5Dataset/tree/a35fbb7dc26c2e00225098b55153044d76ebff4e) and [coordinate deposit](https://zenodo.org/records/14361626) workflow. Those packs use their original four-loss protocol for new runs. Earlier checkpoints retain their recorded objective on resume.
+For historical runs, `prepare.py` and `pack.py` retain the [ProstT5 paired records](https://huggingface.co/datasets/Rostlab/ProstT5Dataset/tree/a35fbb7dc26c2e00225098b55153044d76ebff4e) and [coordinate deposit](https://zenodo.org/records/14361626) workflow. Those packs use their original four-loss protocol for new runs. Use the matching source revision to resume earlier checkpoints.
 
 External evaluations use [ProteinGym v1.3](https://zenodo.org/records/15293562), [CLEAN](https://github.com/tttianhao/CLEAN), [DeepLoc 2.0](https://services.healthtech.dtu.dk/services/DeepLoc-2.0/) and [TAPE](https://github.com/songlab-cal/tape). The pipeline downloads data from their publishers and records digests. Cite the corresponding datasets when reporting results.

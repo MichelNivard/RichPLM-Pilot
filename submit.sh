@@ -4,6 +4,7 @@ set -euo pipefail
 if [[ $# != 5 ]]; then echo "Usage: bash submit.sh calibrate|train|follow|extend|valid|test|external ACCOUNT PACK GEOMETRY RUNS" >&2; exit 2; fi
 MODE="$1"
 account="$2"
+partition="${ANVIL_PARTITION:-ai}"
 PACK="$(realpath "$3")"
 GEO="$(realpath "$4")"
 mkdir -p "$5"
@@ -16,7 +17,7 @@ for f in "$PACK/manifest.json" "$GEO/manifest.json"; do test -r "$f"; done
 submit() {
     local minutes="$1"
     shift
-    sbatch --parsable -A "$account" --time="$minutes" --gpus-per-node="$GPUS" \
+    sbatch --parsable -A "$account" --partition="$partition" --time="$minutes" --gpus-per-node="$GPUS" \
       --mem="$((48 * GPUS))G" --cpus-per-task="$((6 * GPUS))" \
       --job-name="rplm-$MODE-${GPUS}g${variant:-}-$ARM" --output="$RUNS/%x-%j.log" "$@" "$KIT/anvil.sbatch"
 }
@@ -84,6 +85,33 @@ case "$MODE" in
             done
         done ;;
     train|extend)
+        # Reject old production objectives before any billable reservations.
+        read -r GPUS total_minutes chunk kind batch < <("$PYTHON" - "$KIT" "$PACK" "$GEO" "$RUNS" "$MODE" <<'PYTHON'
+import json, math, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from protocol import compile_mode, pack_loss_version
+manifest = json.loads((Path(sys.argv[2]) / "manifest.json").read_text())
+selection = manifest.get("selection", {})
+if selection.get("kind") == "production":
+    options = selection["settings"]
+    blocks = compile_mode(options["gpu"], options.get("compile", False)) == "blocks"
+    if (options["loss_version"] != pack_loss_version(manifest)
+            or options.get("compile_mode") != ("blocks" if blocks else None)):
+        raise SystemExit("Training protocol changed. Recalibrate and freeze a new production pack.")
+    if not (0 < selection["hours_per_arm"] <= 400 and options.get("gpus", 1) in (1, 2, 4)):
+        raise SystemExit("Invalid Anvil reservation budget")
+    if sys.argv[5] == "train":
+        from followup import verify_finals
+        from protocol import PRIMARY
+        pack, geo, runs = map(Path, sys.argv[2:5])
+        completed = [arm for arm in PRIMARY if (runs / "train" / arm / "final.pt").exists()]
+        if completed:
+            verify_finals(pack, geo, runs, completed)
+g = selection.get('settings', {}).get('gpus', 1)
+print(g, math.floor(60 * selection.get('hours_per_arm', 400) / g), selection.get('chunk_hours', 48), selection.get('kind', 'legacy'), selection.get('settings', {}).get('batch', 8192))
+PYTHON
+)
         arms=(mlm joint)
         if [[ $MODE == extend ]]; then
             next=$("$PYTHON" "$KIT/followup.py" "$PACK" "$GEO" "$RUNS")
@@ -94,14 +122,6 @@ case "$MODE" in
             esac
             MODE=train
         fi
-        read -r GPUS total_minutes chunk kind batch < <("$PYTHON" - "$PACK" <<'PYTHON'
-import json, math, sys
-from pathlib import Path
-selection = json.loads((Path(sys.argv[1]) / 'manifest.json').read_text()).get('selection', {})
-g = selection.get('settings', {}).get('gpus', 1)
-print(g, math.floor(60 * selection.get('hours_per_arm', 400) / g), selection.get('chunk_hours', 48), selection.get('kind', 'legacy'), selection.get('settings', {}).get('batch', 8192))
-PYTHON
-)
         [[ "$chunk" =~ ^([1-9]|[1-3][0-9]|4[0-8])$ && "$total_minutes" -ge 1 ]] || { echo "Invalid reservation plan in manifest" >&2; exit 2; }
         if [[ "$kind" == production && "${TRAIN_PASSES:-1}" != 1 ]]; then echo "Production requires one matched pass" >&2; exit 2; fi
         if [[ "$kind" == production ]]; then
@@ -156,10 +176,10 @@ PYTHON
         : "${CATALOG:?export CATALOG before submitting external tasks}"
         for ARM in mlm joint; do test -f "$RUNS/train/$ARM/final.pt"; done
         export EXTRA_ARM=""
-        sbatch -A "$account" --output="$RUNS/external-%A_%a.log" "$KIT/external.sbatch"
+        sbatch -A "$account" --partition="$partition" --output="$RUNS/external-%A_%a.log" "$KIT/external.sbatch"
         for EXTRA_ARM in distance tokens; do
             if [[ -f "$RUNS/train/$EXTRA_ARM/final.pt" ]]; then
-                sbatch -A "$account" --array=0-3%2 --time=02:00:00 \
+                sbatch -A "$account" --partition="$partition" --array=0-3%2 --time=02:00:00 \
                     --output="$RUNS/external-%A_%a.log" "$KIT/external.sbatch"
             fi
         done ;;
