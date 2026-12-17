@@ -1,6 +1,8 @@
 # RichPLM Pilot
 
-Does a protein language model learn more from the same sequences when it also predicts how sequence and structure vary among related proteins? Two 114M-parameter encoders start with the same weights and see exactly the same corrupted amino-acid sequences. Both learn to recover masked amino acids. The joint model also learns 3Di, CS219, Cα distances and two full evolutionary profiles. Only the amino-acid sequence is needed at inference.
+Does predicting structure and evolutionary context improve a protein language model at the same sequence exposure? Two 114M-parameter encoders start with the same weights and see the same corrupted amino-acid sequences. The baseline predicts masked amino acids. **The default joint model (v9) averages five losses** for masked amino acids, observed 3Di, CS219, global log distance and long-range log distance. Both models need only amino acids at inference.
+
+The [base dataset](https://huggingface.co/datasets/MichelNivard/uniref30-afdb-3di-cs219-ca) supplies every default target. CS219 already encodes evolutionary context as discrete states. The default workflow skips the companion PSSM download and join. [Optional v10 preparation](#optional-v10-profile-supervision) adds two distributional targets.
 
 ## Running on Anvil
 
@@ -10,14 +12,6 @@ Use **BF16** for both arms. At 147,456 padded tokens per update on a single H200
 
 The [Anvil architecture guide](https://docs.rcac.purdue.edu/userguides/anvil/architecture/) lists four 80 GB H100s per Anvil AI node. The launcher defaults to `ai`. If your allocation provides H200s on another partition, set `ANVIL_PARTITION` to that partition throughout the run. Check `showpartitions`, `sfeatures` and `mybalance` on the login node. The training code uses the GPU model detected on the compute node.
 
-## What the profiles teach
-
-Imagine a leucine that is visible to the model. At one site almost every aligned sequence has leucine. At another, leucine accounts for 55% of the weighted observations, isoleucine 30% and valine 15%. Copying the input misses the 45% probability on other residues. **Both profile heads predict all 20 probabilities at every supported position, including visible and conserved sites.** MLM keeps its original corruption and prediction task.
-
-The [base dataset](https://huggingface.co/datasets/MichelNivard/uniref30-afdb-3di-cs219-ca) includes CS219, a compact HH-suite representation of evolutionary context. The [companion dataset](https://huggingface.co/datasets/MichelNivard/uniref30-evolutionary-profiles) supplies weighted amino-acid and Foldseek 3Di frequencies from existing UniRef30 cluster alignments. These describe variation among the aligned members and, for 3Di, the subset with usable structures. They need no new homology search, MSA construction, structural inference or GPU preprocessing. The 3Di distribution describes variation among homologues. It cannot establish which conformations a single protein adopts.
-
-The encoder feeds independent classifiers for MLM, observed 3Di, CS219, AA profile and 3Di profile. Neither profile goes through the MLM logits or the observed 3Di classifier. The two new heads together add 30,760 parameters. All objectives share one forward pass. The main comparison tests the combined training recipe. Isolating the benefit of the profiles would require an additional matched run omitting just those heads.
-
 ## Matched experiment
 
 All arms learn masked amino acids. The optional arms test the distance objectives and the two token objectives separately. Each update averages the active terms with equal coefficients. Every term is active from the first update of its arm.
@@ -25,12 +19,12 @@ All arms learn masked amino acids. The optional arms test the distance objective
 | Arm | Active terms | Weight per term | Launch condition |
 |---|---|---:|---|
 | `mlm` | MLM | 1 | Primary |
-| `joint` with profiles (v10) | MLM, 3Di, CS219, both log-distance terms and both profiles | 1/7 | Primary when the pack includes profiles |
-| `joint` without profiles (v9) | MLM, 3Di, CS219 and both log-distance terms | 1/5 | Primary when the pack omits profiles |
+| `joint` (v9) | MLM, 3Di, CS219 and both log-distance terms | 1/5 | Primary by default |
+| `joint` (v10) | The five v9 terms plus AA and 3Di profile KL | 1/7 | Replaces v9 only when explicitly selected during preparation |
 | `distance` | MLM and both log-distance terms | 1/3 | Both primary runs finish in ≤200 GPU-hours **each** |
 | `tokens` | MLM, 3Di and CS219 | 1/3 | All three earlier runs finish in ≤200 GPU-hours **each** |
 
-MLM selects 15% of positions for mask/random/keep corruption. The 3Di and CS219 heads predict all defined states. The distance head predicts a single symmetric Cα map per crop. The global log-distance target keeps its 64 Å cap. Predictions remain uncapped. The long-range log-distance target uses the original distance.
+MLM selects 15% of positions for mask/random/keep corruption. The 3Di and CS219 heads predict all defined states, including at visible positions. Ignore undefined 3Di (20), CS219 ANY (219) and padding independently. State zero is valid in both alphabets. The pLDDT cutoff affects only geometry. The distance head predicts a single symmetric Cα map per crop. The global log-distance target keeps its 64 Å cap. Predictions remain uncapped. The long-range log-distance target uses the original distance.
 
 | Distance term | Squared error | Eligible pairs |
 |---|---|---|
@@ -39,21 +33,17 @@ MLM selects 15% of positions for mask/random/keep corruption. The 3Di and CS219 
 
 For a true distance of 120 Å between positions at least 24 residues apart, the two terms use targets of 64 Å and 120 Å respectively. Each term averages over eligible pairs within each crop and then over eligible crops. The previous long-range loss in linear distance units has been removed from every training path. [Matched A100 results and H200 precision comparison](EXPERIMENT.md#evidence-from-the-5m-runs)
 
-**Profile reliability.** For each alphabet, use the per-residue contributor count from `aa_support` or `three_di_support`. Zero or one contributor gets weight zero. Otherwise the weight is `(n - 1) / (n + 3)`. Support of 2, 5 and 17 gives weights 0.20, 0.50 and 0.80. Each head averages forward KL divergence in nats using the sum of its own weights across the global batch. When no eligible labels exist its term contributes zero, with the other coefficients unchanged. The relative weights give better-supported columns more say. They never remove a protein from the cohort. Whole-protein `n_members` and `n_matched` check the upper bounds on support.
-
-The stored profiles are Henikoff-weighted probabilities with the representative included where usable. A well-supported column that is entirely leucine still teaches conservation. The pLDDT cutoff affects only geometry. Undefined 3Di (20), CS219 ANY (219), padding and unsupported profile entries are ignored independently. State zero is valid in both alphabets.
-
-**The same backbone in every arm.** All runs instantiate the same 16-layer, 768-wide bidirectional Transformer, including all heads. Each layer has 12 full attention heads and a 3,072-wide feed-forward network, with pre-layer normalization, learned positions and a single residual stream. The control activates only the amino-acid classifier. The joint arm activates all objectives from the first update.
+**The same backbone in every arm.** All runs instantiate the same 16-layer, 768-wide bidirectional Transformer, including the same heads within each protocol. Each layer has 12 full attention heads and a 3,072-wide feed-forward network, with pre-layer normalization, learned positions and a single residual stream. The control activates only the amino-acid classifier. The joint arm activates all objectives from the first update.
 
 Every arm makes one pass over the same frozen training proteins, crops, batches and amino-acid masks. Slurm time limits govern checkpointing. Step 7 produces the validation MLM curves, paired external benchmarks and optional GPU-hour table.
 
-**Select one joint recipe per experiment.** The commands below use v10. For v9, change the directory suffix from `-v10` to `-v9` throughout, skip `python profiles.py` and omit `--profiles "$profiles"` in both calibration and production pack commands. In the [5M A100 comparison](https://huggingface.co/MichelNivard/RichPLM-Pilot-5M-PSSM-no-linear), adding the two profiles to the five terms changed validation loss by +0.00153 nats (paired 95% interval −0.00083 to +0.00398). The incremental benefit was uncertain at that endpoint. Choose the protocol before calibration.
+**Why five losses?** In the [5M A100 comparison](https://huggingface.co/MichelNivard/RichPLM-Pilot-5M-PSSM-no-linear), adding both profiles changed masked validation loss by +0.00153 nats per residue (paired 95% interval −0.00083 to +0.00398). The incremental benefit was uncertain at that endpoint. Start with the simpler five-term objective.
 
-**Upgrading an existing experiment.** Reuse verified Parquet files, compatible candidate pools, screens and calibration input packs for unchanged sources and settings. Profile joins need a pool with the profile keys for all splits. Start fresh calibration measurements, build a new production manifest and use a new run directory. Older UniRef30 objectives cannot be resumed under v9 or v10. Use the original code and files for historical runs.
+**Upgrading an existing experiment.** Reuse verified Parquet files, compatible candidate pools and screens for unchanged sources and settings. New packs declare `joint_loss_version`. An older UniRef30 calibration pack without this field defaults to v9 even if it contains profiles. A frozen v10 production plan stays v10. To change objectives, use fresh pack and run directories, recalibrate and train from scratch. Use the original code and files to resume historical runs. Earlier objectives with a linear distance loss are incompatible with v9 and v10.
 
 ## 1. Prepare the external tests and candidate pool on CPU
 
-Use Python 3.12, curl, a recent MMseqs2 on PATH and local SSD or shared scratch. The pinned [build manifest](https://huggingface.co/datasets/MichelNivard/uniref30-afdb-3di-cs219-ca/blob/c64a42115b909f2b8b100c0d8c72cdf97f54c886/build/manifest.json) lists 13,907,411 published rows in 157 verified shards (49.5 GB). Allow another 9 bytes per retained residue for each packed copy, plus indexes, full-length FASTA and MMseqs2 scratch. The dataset already includes both labels, coordinates and confidence.
+Use Python 3.12, curl, a recent MMseqs2 on PATH and local SSD or shared scratch. The pinned [build manifest](https://huggingface.co/datasets/MichelNivard/uniref30-afdb-3di-cs219-ca/blob/c64a42115b909f2b8b100c0d8c72cdf97f54c886/build/manifest.json) lists 13,907,411 published rows in 157 verified shards (49.5 GB). Allow 9 bytes per retained residue for each packed copy and 44 bytes per retained protein for candidate pool keys, plus indexes, full-length FASTA and MMseqs2 scratch. The dataset already includes both labels, coordinates and confidence.
 
 ```bash
 git clone https://github.com/MichelNivard/RichPLM-Pilot.git
@@ -64,37 +54,29 @@ python -m pip install -r requirements-prep.txt -r requirements-external.txt
 mmseqs version
 
 revision=c64a42115b909f2b8b100c0d8c72cdf97f54c886
-work=$PWD/work/$revision-v10
+work=$PWD/work/$revision-v9
 catalog=$work/benchmarks
 pool=$work/pool
-profiles=$work/profiles
 screen=$work/screen
 cal=$work/calibration-pack
-runs=$PWD/runs/$revision-v10
+runs=$PWD/runs/$revision-v9
 mkdir -p "$runs"
 python benchmarks.py "$work/downloads" "$catalog"
 python uniref.py "$PWD/work/parquet" "$pool" --revision "$revision"
-python profiles.py "$profiles"
 python screen.py "$pool" "$catalog" "$screen" --threads 8
 python external.py sequence-baseline "$catalog" "$runs/ec-sequence.json" --threads 8
 ```
 
-**Pin the profiles once.** `profiles.py` resolves the companion commit once, records it in `revision.txt` and reuses it on restart. For an exact repeat, supply `--revision` with the recorded 40-character companion commit. This is a different repository from the base. The downloader verifies checksums and skips shards certified to have no positions at depth ≥2 in either alphabet. Check the reported build status. A snapshot marked `building` supplies partial supervision. Choose a fresh directory to include later uploads. An existing local companion snapshot or verified reordered export with `build/manifest.json` and `data/` can also be used directly.
+**To use a larger upload**, use one 40-character dataset commit for the entire experiment. The loader reads only verified shards listed by that commit, checks their SHA-256 and row counts, and ignores audit tables and pending uploads. Rerun an interrupted preparation command to reuse cached downloads. To include a later upload, change `revision` before setting the paths and repeat from step 1 with fresh outputs. There is no 15M ceiling. The maximum is the entire eligible, screened training split available at that revision. For a small wiring check use `--max-shards 1` on `uniref.py` with fresh paths. Limited shards are unsuitable for estimating population coverage.
 
-**Disk budget.** Allow 44 bytes per retained protein for join keys in the pool. For each selected pack, add 16 bytes per protein for pointers and 24 bytes per cropped residue for each profile track with any usable label in that crop. The maximum extra payload is 48 GB per billion residues. Only calibration and production packs receive these tracks. The companion Parquet cache stays on the preparation machine.
-
-**To use a larger upload**, use one 40-character dataset commit for the entire experiment. The loader reads only verified shards listed by that commit, checks their SHA-256 and row counts, and ignores audit tables and pending uploads. Rerun an interrupted preparation command to reuse cached downloads. To include a later upload, change `revision` before setting the paths and repeat from step 1 with fresh outputs. There is no 15M ceiling. The maximum is the entire eligible, screened training split available at that revision. For a small wiring check use `--max-shards 1` on both download commands with fresh paths. Limited shards are unsuitable for estimating population coverage.
-
-The source publishes a single collection. We deduplicate full sequences, exclude noncanonical chains and chains shorter than 30, and assign validation and test by stable full-sequence hash (about one in 10,000 each). Every track uses the same deterministic crop up to 512 residues. The external screen uses full chains. It excludes exact matches and MMseqs2 hits with ≥30% identity covering ≥80% of both chains against all four external test panels. Short shared domains can escape this screen. This screen checks representatives. Individual contributors to the precomputed profiles are unavailable for independent screening, so indirect homology to evaluation proteins remains possible.
+The source publishes a single collection. We deduplicate full sequences, exclude noncanonical chains and chains shorter than 30, and assign validation and test by stable full-sequence hash (about one in 10,000 each). Every track uses the same deterministic crop up to 512 residues. The external screen uses full chains. It excludes exact matches and MMseqs2 hits with ≥30% identity covering ≥80% of both chains against all four external test panels. Short shared domains can escape this screen.
 
 ## 2. Build the calibration pack
 
 ```bash
-python cohort.py "$pool" "$screen" "$cal" --calibration-size 100000 --profiles "$profiles"
+python cohort.py "$pool" "$screen" "$cal" --calibration-size 100000
 calgeo=$cal/geometry
 ```
-
-The CPU join matches the original UniRef30 key, verifies the representative accession, full length and sequence SHA-256, then applies the exact base crop. The datasets can be in different orders. Check the printed coverage by split and alphabet. `eligible` counts residue positions with support ≥2, and `variable` counts those with multiple positive probability bins. The packer fails if an entire training profile task has no usable labels.
 
 This chooses up to 100,000 eligible proteins in a seeded random order. The pack includes the CS219 track and a `geometry/` directory. Cα coordinates are centered and stored in float16. Both endpoints must have pLDDT ≥70 for a distance label. Crops with fewer than two confident residues still contribute sequence, 3Di and CS219 targets.
 
@@ -169,7 +151,7 @@ Run this on the preparation machine after all requested calibration jobs complet
 source .venv-prep/bin/activate
 pack=$work/production-pack
 geo=$pack/geometry
-python cohort.py "$pool" "$screen" "$pack" --calibration "$runs/calibrate" --profiles "$profiles"
+python cohort.py "$pool" "$screen" "$pack" --calibration "$runs/calibrate"
 python - "$pack" "$geo" <<'PYCODE'
 import json, sys
 from pathlib import Path
@@ -177,7 +159,7 @@ pack, geo = [json.loads((Path(p) / "manifest.json").read_text()) for p in sys.ar
 print("Frozen training split", pack["splits"]["train"])
 print("Selection and calibration", pack["selection"])
 print("Actual coordinate coverage", geo["coverage"])
-print("Profile coverage", pack.get("profiles", {}).get("coverage"))
+print("Joint loss version", pack["joint_loss_version"])
 PYCODE
 ```
 
@@ -190,7 +172,7 @@ Check `$pack/calibration.csv` for the two selected rows and projected cost of pr
 **If you have a deadline**, use this command *in place of* the first `cohort.py` production command above. The example allows 14 calendar days from training submission and assumes 12 hours in queue before each segment on the critical path. Substitute estimates from your allocation. Calibration, CPU staging, optional runs and downstream evaluation take additional time. The assumed wait is a scenario input. Slurm controls the actual start times.
 
 ```bash
-python cohort.py "$pool" "$screen" "$pack" --calibration "$runs/calibrate" --profiles "$profiles" \
+python cohort.py "$pool" "$screen" "$pack" --calibration "$runs/calibrate" \
     --wall-days 14 --queue-hours-per-job 12 --chunk-hours 48
 ```
 
@@ -201,27 +183,56 @@ The planner accounts for each queue entry and can reduce the cohort equally for 
 ```bash
 server=USER@CLUSTER
 project=/path/to/shared/RichPLM-Pilot
-ssh "$server" "mkdir -p '$project/work/$revision-v10' '$project/runs/$revision-v10'"
+ssh "$server" "mkdir -p '$project/work/$revision-v9' '$project/runs/$revision-v9'"
 git archive HEAD | ssh "$server" "tar -x -C '$project'"
-rsync -a --partial --exclude=identity.sqlite "$cal" "$server:$project/work/$revision-v10/"
+rsync -a --partial --exclude=identity.sqlite "$cal" "$server:$project/work/$revision-v9/"
 # After calibration on the server:
-rsync -a --include='*/' --include=sweep.json --include=done.json --include=trials.csv --include=submissions.tsv --include=layouts.txt --include=calibration.json --include=steps.jsonl --exclude='*' "$server:$project/runs/$revision-v10/calibrate/" "$runs/calibrate/"
+rsync -a --include='*/' --include=sweep.json --include=done.json --include=trials.csv --include=submissions.tsv --include=layouts.txt --include=calibration.json --include=steps.jsonl --exclude='*' "$server:$project/runs/$revision-v9/calibrate/" "$runs/calibrate/"
 # After step 4 on the workstation:
-rsync -a --partial --exclude=identity.sqlite "$pack" "$catalog" "$server:$project/work/$revision-v10/"
-rsync -a "$runs/ec-sequence.json" "$server:$project/runs/$revision-v10/"
+rsync -a --partial --exclude=identity.sqlite "$pack" "$catalog" "$server:$project/work/$revision-v9/"
+rsync -a "$runs/ec-sequence.json" "$server:$project/runs/$revision-v9/"
 ```
 
 In a new server shell, set the same `revision` and Slurm `account` as above, then restore the paths from the project root.
 
 ```bash
-work=$PWD/work/$revision-v10
-runs=$PWD/runs/$revision-v10
+work=$PWD/work/$revision-v9
+runs=$PWD/runs/$revision-v9
 catalog=$work/benchmarks
 cal=$work/calibration-pack
 calgeo=$cal/geometry
 pack=$work/production-pack
 geo=$pack/geometry
 ```
+
+### Optional v10 profile supervision
+
+Skip this section for the default five losses. To train with seven losses, choose fresh `-v10` work and run paths **before step 1**, including in the workstation transfer commands. Reuse an existing compatible pool and screen by pointing `pool` and `screen` to them. The pool must have `profile_keys.bin` for every split. Keep the same companion snapshot for calibration and production.
+
+In step 2, replace the calibration pack commands with the following.
+
+```bash
+profiles=$work/profiles
+python profiles.py "$profiles"
+python cohort.py "$pool" "$screen" "$cal" --calibration-size 100000 --profiles "$profiles"
+calgeo=$cal/geometry
+```
+
+Run step 3 as written. In step 4, set `pack` and `geo` as shown there and replace the production pack command with the following. Include the same `--profiles "$profiles"` argument if using the deadline variant. Training and evaluation read the selected protocol from the pack.
+
+```bash
+python cohort.py "$pool" "$screen" "$pack" --calibration "$runs/calibrate" --profiles "$profiles"
+```
+
+**Pin the profiles once.** `profiles.py` resolves the companion commit once, records it in `revision.txt` and reuses it on restart. For an exact repeat, supply `--revision` with the recorded 40-character companion commit. This is a different repository from the base. The downloader verifies checksums and skips shards certified to have no positions at depth ≥2 in either alphabet. Check the reported build status. A snapshot marked `building` supplies partial supervision. Choose a fresh directory to include later uploads. An existing local companion snapshot or verified reordered export with `build/manifest.json` and `data/` can also be used directly.
+
+**Extra storage.** For each selected pack, add 16 bytes per protein for pointers and 24 bytes per cropped residue for each profile track with any usable label in that crop. The maximum extra payload is 48 GB per billion residues. Only calibration and production packs receive these tracks. The companion Parquet cache stays on the preparation machine.
+
+The CPU join matches the original UniRef30 key, verifies the representative accession, full length and sequence SHA-256, then applies the exact base crop. The datasets can be in different orders. Check the printed coverage by split and alphabet. `eligible` counts residue positions with support ≥2, and `variable` counts those with multiple positive probability bins. The packer fails if an entire training profile task has no usable labels. The external screen applies to representatives. The profile dataset does not identify individual contributors for independent screening.
+
+The [companion dataset](https://huggingface.co/datasets/MichelNivard/uniref30-evolutionary-profiles) supplies Henikoff-weighted AA and 3Di frequencies from existing UniRef30 alignments. These frequencies describe variation among homologues. They cannot establish which conformations a single protein adopts. Two independent heads predict all 20 probabilities for each alphabet, including at visible and conserved positions. For a visible leucine with 55% leucine, 30% isoleucine and 15% valine in the alignment, copying the input misses 45% of the probability mass.
+
+**Profile reliability.** For each alphabet, use the per-residue contributor count from `aa_support` or `three_di_support`. Zero or one contributor gets weight zero. Otherwise the weight is `(n - 1) / (n + 3)`. Support of 2, 5 and 17 gives weights 0.20, 0.50 and 0.80. Each head averages forward KL divergence in nats using the sum of its own weights across the global batch. When no eligible labels exist its term contributes zero, with the other coefficients unchanged. The relative weights give better-supported columns more say. They never remove a protein from the cohort. Whole-protein `n_members` and `n_matched` check the upper bounds on support.
 
 ## 5. Train and evaluate the matched arms
 
@@ -265,9 +276,9 @@ On two or four GPUs, PyTorch distributes complete proteins from one logical mini
 
 The per-arm file `$runs/train/ARM/submissions.tsv` lists job IDs, GPU counts and wall minutes. A failed segment blocks its successors. Check its Slurm log, `latest.pt` and billed hours before recovery. If production finishes early you can cancel the remaining pending segments belonging to that arm. Slurm will otherwise start them and the launcher exits immediately. The allocation report compares the two arms on validation masked-AA loss. The long-range contact probe at L/5 remains the structural endpoint.
 
-**Does the AA profile head learn more than copying?** For v10, see `native_profiles.aa_visible` in `$runs/valid/joint/summary.json`. On unselected visible sites the target alternative mass is one minus the profile probability on the representative amino acid. Compare the model's weighted mean absolute error (`model_mae`) with always predicting zero alternative mass (`copy_mae`). Lower is better. Also check the signed difference between predicted and true mean alternative mass. The two `kl_nats` fields score the full 20-state distributions at all eligible positions. A missing diagnostic means the held-out split had no support for it. These are joint-head diagnostics. The matched validation curves still use only MLM.
+**Does the optional v10 AA profile head learn more than copying?** See `native_profiles.aa_visible` in `$runs/valid/joint/summary.json`. On unselected visible sites the target alternative mass is one minus the profile probability on the representative amino acid. Compare the model's weighted mean absolute error (`model_mae`) with always predicting zero alternative mass (`copy_mae`). Lower is better. Also check the signed difference between predicted and true mean alternative mass. The two `kl_nats` fields score the full 20-state distributions at all eligible positions. A missing diagnostic means the held-out split had no support for it. These are joint-head diagnostics. The matched validation curves still use only MLM.
 
-**Reading the auxiliary results.** With profiles, joint training logs record `aa_profile` and `three_di_profile` KL, each with `_labels` and `_weight` counts, plus `cs219` and `cs219_labels` alongside `3di` and `3di_labels`. Internal evaluation fits fresh linear 3Di and CS219 probes to each frozen encoder. The per-arm `summary.json` reports macro accuracies, a global majority baseline, an amino-acid lookup fitted on training labels and the gain over that lookup for each alphabet. `compare.py` reports paired intervals for the probes. On a first-shard diagnostic, amino-acid identity alone predicted the CS219 state with 69.3% mean per-protein accuracy. The gain over that baseline helps assess what context adds. [Diagnostic details](EXPERIMENT.md#verification-on-uniref30afdb)
+**Reading the auxiliary results.** Joint training logs record `cs219` and `cs219_labels` alongside `3di` and `3di_labels`. Only v10 also records `aa_profile` and `three_di_profile` KL, each with `_labels` and `_weight` counts. Internal evaluation fits fresh linear 3Di and CS219 probes to each frozen encoder. The per-arm `summary.json` reports macro accuracies, a global majority baseline, an amino-acid lookup fitted on training labels and the gain over that lookup for each alphabet. `compare.py` reports paired intervals for the probes. On a first-shard diagnostic, amino-acid identity alone predicted the CS219 state with 69.3% mean per-protein accuracy. The gain over that baseline helps assess what context adds. [Diagnostic details](EXPERIMENT.md#verification-on-uniref30afdb)
 
 The allocation curves compare only validation MLM loss.
 
@@ -334,7 +345,6 @@ With the preparation, training and external requirements installed, run the foll
 
 ```bash
 python -m unittest discover -v
-python smoke_profiles.py
 python smoke_sweep.py
 python smoke_v5.py
 python smoke.py
@@ -342,11 +352,11 @@ python smoke_external.py
 python smoke_parallel.py --math-only
 ```
 
-Where local process-group sockets are available, run `python smoke_parallel.py` without `--math-only` for the two-process Gloo test. Check actual GPU memory, compilation and NCCL scaling during calibration.
+For the optional v10 workflow, also run `python smoke_profiles.py`. Where local process-group sockets are available, run `python smoke_parallel.py` without `--math-only` for the two-process Gloo test. Check actual GPU memory, compilation and NCCL scaling during calibration.
 
 ## Data attribution
 
-The [profile dataset card](https://huggingface.co/datasets/MichelNivard/uniref30-evolutionary-profiles) describes the alignment projection, Henikoff weights, quantization and CC BY-SA 4.0 attribution. The [UniRef30–AFDB dataset card](https://huggingface.co/datasets/MichelNivard/uniref30-afdb-3di-cs219-ca) lists CC BY-SA 4.0, source licences, citations and the precision of the Foldcomp-derived coordinates and confidence scores. Cite UniClust/UniRef30, HH-suite, AlphaFold DB, Foldcomp and Foldseek. [Purdue Anvil AI](https://support.access-ci.org/documentation/resources/anvil-ai)
+The [UniRef30–AFDB dataset card](https://huggingface.co/datasets/MichelNivard/uniref30-afdb-3di-cs219-ca) lists CC BY-SA 4.0, source licences, citations and the precision of the Foldcomp-derived coordinates and confidence scores. Cite UniClust/UniRef30, HH-suite, AlphaFold DB, Foldcomp and Foldseek. For v10, also see the [profile dataset card](https://huggingface.co/datasets/MichelNivard/uniref30-evolutionary-profiles) for alignment projection, Henikoff weights, quantization and attribution. [Purdue Anvil AI](https://support.access-ci.org/documentation/resources/anvil-ai)
 
 For historical runs, `prepare.py` and `pack.py` retain the [ProstT5 paired records](https://huggingface.co/datasets/Rostlab/ProstT5Dataset/tree/a35fbb7dc26c2e00225098b55153044d76ebff4e) and [coordinate deposit](https://zenodo.org/records/14361626) workflow. Those packs use their original four-loss protocol for new runs. Use the matching source revision to resume earlier checkpoints.
 

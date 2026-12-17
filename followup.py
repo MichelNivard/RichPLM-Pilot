@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from fetch import sha256
-from protocol import LENGTH_GROUP, LOSS_VERSION, OPTIONAL, PRIMARY, PROFILE_VERSION, compile_mode
+from protocol import LENGTH_GROUP, OPTIONAL, PRIMARY, compile_mode, pack_loss_version
 
 LIMIT = 200  # GPU-hours per prerequisite, inclusive
 
@@ -79,7 +79,7 @@ def verify_finals(pack, geo, runs, arms):
     selection = manifest["selection"]
     options = selection["settings"]
     split = manifest["splits"]["train"]
-    version = PROFILE_VERSION if "profiles" in manifest else LOSS_VERSION
+    version = pack_loss_version(manifest)
     if (
         selection["kind"] != "production"
         or options["loss_version"] != version
