@@ -14,8 +14,8 @@ import time
 from budget import steady_rate
 from fetch import sha256
 from protocol import (
-    CURRENT_VERSIONS, DEFAULT_PADDED_TOKENS, H200_PADDED_TOKENS, PRIMARY,
-    compile_mode, is_h200, pack_loss_version,
+    CURRENT_VERSIONS, DEFAULT_MODEL_SIZE, DEFAULT_PADDED_TOKENS, H200_PADDED_TOKENS, PRIMARY,
+    compile_mode, is_h200, model_batch, model_settings, pack_loss_version,
 )
 
 GRID = (4096, 8192, 16384, 32768, 65536, DEFAULT_PADDED_TOKENS, H200_PADDED_TOKENS)
@@ -23,6 +23,17 @@ MEMORY_LIMIT = 0.90
 NEAR_PEAK = 0.95
 SLOTS = (1, 2, 4)
 HERE = Path(__file__).resolve().parent
+# Older plans and calibration records predate selectable architecture and context.
+LEGACY = model_settings({})
+
+
+def batch_grid(size, context):
+    """Keep seven trials per mode. Stress a whole number of full crops on each GPU."""
+    candidates = GRID
+    if size != DEFAULT_MODEL_SIZE:
+        reference = model_batch(size)
+        candidates = tuple(reference * n // 4 for n in (1, 2, 3, 4, 5, 6, 8))
+    return tuple((n + context // 2) // context * context for n in candidates)
 
 
 def read(path):
@@ -50,6 +61,7 @@ def identify(pack, geo):
         geo=sha256(geo / "manifest.json"),
         loss_version=pack_loss_version(manifest),
         cohort_source=manifest["selection"]["source"],
+        **model_settings(manifest),
     )
 
 
@@ -58,8 +70,9 @@ def initialize(root, pack, geo):
     from train import stress_rows
 
     plan = identify(pack, geo)
-    # Fail before booking GPUs if the calibration sample cannot exercise 512.
-    stress_rows(Corpus(pack, "train", geo), GRID[0])
+    # Fail before booking GPUs if no confident crop exercises the full context.
+    grid = batch_grid(plan["model_size"], plan["max_length"])
+    stress_rows(Corpus(pack, "train", geo), grid[0])
     root.mkdir(parents=True, exist_ok=False)
     write(root / "sweep.json", plan)
 
@@ -162,7 +175,7 @@ def launch(folder, pack, geo, row, minutes):
 
 
 def metrics(folder, plan, row):
-    record = read(folder / "calibration.json")
+    record = LEGACY | read(folder / "calibration.json")
     expected = dict(
         **plan, device="cuda", tiny=False, distance_mode="full", stress_tokens=2 * row["batch"]
     )
@@ -208,7 +221,7 @@ def write_table(path, rows):
 
 
 def stage(root, pack, geo, gpus, scan_only=False):
-    plan = read(root / "sweep.json")
+    plan = LEGACY | read(root / "sweep.json")
     if identify(pack, geo) != plan:
         raise ValueError("pack changed since submission")
     name = "scan" if scan_only else f"confirm-{gpus}"
@@ -246,9 +259,10 @@ def stage(root, pack, geo, gpus, scan_only=False):
         return row["status"]
 
     scan = [] if scan_only else read(root / "scan/done.json")
+    grid = batch_grid(plan["model_size"], plan["max_length"])
     if scan_only or gpus > 1:
         for compiled in (False, True):
-            sizes = GRID if scan_only else shortlist(scan, compiled, gpus)
+            sizes = grid if scan_only else shortlist(scan, compiled, gpus)
             for local in sizes:
                 if trial("joint", local, compiled) == "oom":
                     break  # skip larger sizes in this mode, try the other mode independently
@@ -266,7 +280,7 @@ def stage(root, pack, geo, gpus, scan_only=False):
 
 def confirmed(root):
     """Require every scheduled stage to finish, and verify both arms of each usable pair."""
-    plan = read(root / "sweep.json")
+    plan = LEGACY | read(root / "sweep.json")
     if plan["loss_version"] not in CURRENT_VERSIONS:
         raise ValueError("repeat sweep with current training objective")
     scan = read(root / "scan/done.json")

@@ -22,16 +22,18 @@ HERE = Path(__file__).resolve().parent
 
 def fake_trial(folder, pack, geo, row, minutes):
     # Synthetic measurements only. An unsafe candidate is deliberately fastest.
+    plan = sweep.identify(pack, geo)
     g, n = row["gpus"], row["per_gpu"]
     assert row["batch"] == g * n
-    if n >= 65536:
+    rank = sweep.batch_grid(plan["model_size"], plan["max_length"]).index(n)
+    if rank >= 4:
         return "oom"
     if row["stage"] == "confirm-4" and row["trial"] == "final":
         return "timeout"
-    if row["compile"] and n == 4096:
+    if row["compile"] and rank == 0:
         return "failed"
-    fraction = 0.91 if n == 32768 else 0.90
-    rate = {4096: 75, 8192: 94, 16384: 100, 32768: 300}[n] * g
+    fraction = 0.91 if rank == 3 else 0.90
+    rate = (75, 94, 100, 300)[rank] * g
     if row["compile"]:
         rate *= 1.25
     if row["arm"] == "mlm":
@@ -41,7 +43,7 @@ def fake_trial(folder, pack, geo, row, minutes):
     start = 2 * row["batch"]
     interval = round(60 * rate)
     data = dict(
-        **sweep.identify(pack, geo),
+        **plan,
         arm=row["arm"],
         batch=row["batch"],
         compile=row["compile"],
@@ -68,10 +70,13 @@ def fake_trial(folder, pack, geo, row, minutes):
     return "completed"
 
 
-def main():
+def check(size, context, peak_lr):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        pool = uniref_fixture(root)
+        pool = uniref_fixture(root, long_length=1300, context=context)
+        grid = sweep.batch_grid(size, context)
+        batch = grid[2]
+        expected = dict(model_size=size, max_length=context, peak_lr=peak_lr)
         screen, cal, runs, prod = (root / x for x in ("screen", "cal", "runs", "prod"))
         screen.mkdir()
         np.save(screen / "blocked.npy", np.array([], dtype=int))
@@ -116,7 +121,11 @@ wc -l < "$RUNS/jobs"
             assert bool(p.returncode) == fail, p.stderr + p.stdout
             return p
 
-        run(sys.executable, "cohort.py", pool, screen, cal, "--calibration-size", 100000)
+        options = [] if size == "100m" else ["--model-size", size]
+        run(
+            sys.executable, "cohort.py", pool, screen, cal, "--calibration-size", 100000, *options
+        )
+        assert sweep.read(cal / "manifest.json")["selection"]["settings"] == expected
         run(
             sys.executable,
             "train.py",
@@ -141,6 +150,7 @@ wc -l < "$RUNS/jobs"
             "--sweep",
         )
         cpu = sweep.read(root / "cpu/calibration.json")
+        assert expected.items() <= cpu.items()
         assert cpu["stress_tokens"] == 2048 and cpu["steps"] == 20
         assert not list((root / "cpu").glob("*.pt"))
         cmd = "bash", "submit.sh", "calibrate", "test", cal, geo, runs
@@ -162,22 +172,28 @@ wc -l < "$RUNS/jobs"
             sweep.stage(logs, cal, geo, 1, True)
             scan = sweep.read(logs / "scan/done.json")
             assert sum(r["status"] == "oom" for r in scan) == 2
-            assert not any(r["per_gpu"] > 65536 for r in scan)
+            assert [r["per_gpu"] for r in scan] == list(grid[:5]) * 2
             assert sum(r["status"] == "low_headroom" for r in scan) == 2
-            assert sweep.choose(scan)["per_gpu"] == 16384 and sweep.choose(scan)["compile"]
+            assert sweep.choose(scan)["per_gpu"] == batch and sweep.choose(scan)["compile"]
             for g in (1, 2):
                 sweep.stage(logs, cal, geo, g)
             assert "incomplete sweep" in run(*freeze, fail=True).stderr
             sweep.stage(logs, cal, geo, 4)
         run(sys.executable, "sweep.py", "report", logs)
+        if size == "1b":
+            mismatch = run(*freeze, "--model-size", "100m", fail=True)
+            assert "differs from calibration" in mismatch.stderr
         run(*freeze)
-        plan = sweep.read(prod / "manifest.json")["selection"]
+        manifest = sweep.read(prod / "manifest.json")
+        assert manifest["model_size"] == size and manifest["max_length"] == context
+        plan = manifest["selection"]
+        assert expected.items() <= plan["settings"].items()
         assert len(plan["layouts"]) == 2
-        assert plan["settings"]["batch"] == 16384 and plan["settings"]["compile"]
+        assert plan["settings"]["batch"] == batch and plan["settings"]["compile"]
         assert plan["settings"]["gpus"] == 1
         assert abs(plan["slower_arm_per_gpu_s"] - 125) < 1e-8
         assert plan["optimizer_updates"] == len(
-            list(Corpus(prod, "train", prod / "geometry").batches(7, 0, 16384))
+            list(Corpus(prod, "train", prod / "geometry").batches(7, 0, batch))
         )
         with (prod / "calibration.csv").open() as f:
             records = list(csv.DictReader(f))
@@ -187,7 +203,7 @@ wc -l < "$RUNS/jobs"
         assert any(r["status"] == "timeout" for r in records)
         run("bash", "submit.sh", "train", "test", prod, prod / "geometry", runs)
         training = (runs / "jobs").read_text().splitlines()[4:]
-        assert training and all(" 1 16384 " in j for j in training)
+        assert training and all(f" 1 {batch} " in j for j in training)
         # Moving just outside the tolerance should change the winner.
         a, b = plan["layouts"]
         a["slower_arm_per_gpu_s"], b["slower_arm_per_gpu_s"] = 95, 100
@@ -202,8 +218,14 @@ wc -l < "$RUNS/jobs"
             "changed or unsafe" in run(sys.executable, "sweep.py", "report", logs, fail=True).stderr
         )
         print(
-            "PASS: 512 stress, 18 GPU-hour plan, OOM stops, headroom, screening, paired confirmation, production handoff"
+            f"PASS: {size}/{context} stress, 18 GPU-hour plan, OOM stops, headroom, "
+            "screening, paired confirmation, production handoff"
         )
+
+
+def main():
+    check("100m", 512, 3e-4)
+    check("1b", 1024, 1e-4)
 
 
 if __name__ == "__main__":

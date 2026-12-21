@@ -101,6 +101,8 @@ def main():
         return
     import torch
     from model import load_checkpoint_model
+    from protocol import pack_context
+    from validation import training_stream
 
     if a.batch < 1:
         p.error("batch size must be positive")
@@ -116,6 +118,8 @@ def main():
             raise ValueError("sequence baseline uses a different catalog")
         baseline = base["hits"]
     model, ck = load_checkpoint_model(a.checkpoint, a.device)
+    if model.preset.context != pack_context(pack):
+        raise ValueError("checkpoint context differs from the evaluation pack")
     if torch.device(a.device).type == "cuda" and torch.cuda.is_bf16_supported():
         model.to(dtype=torch.bfloat16)
     sig = ck["signature"]
@@ -127,11 +131,7 @@ def main():
         task=a.task,
         arm=sig["arm"],
         position=ck["position"],
-        training_stream={
-            k: sig[k]
-            for k in ("pack", "geo", "seed", "batch", "tokens", "compile", "compile_mode", "length_group")
-            if k in sig
-        },
+        training_stream=training_stream(sig),
         catalog=catalog_hash,
         checkpoint=sha256(a.checkpoint),
         baseline=sha256(a.baseline) if a.task == "ec" else None,
@@ -162,10 +162,11 @@ def main():
         }
     )
     if a.task == "dms":
+        from benchmarks import dms_audit
         from variant_eval import evaluate
 
         result = evaluate(model, a.catalog, rows, a.device, a.batch)
-        coverage["audit"] = meta.get("proteingym", {})
+        coverage["audit"] = dms_audit(a.catalog, model.preset.context)
         coverage["undefined_correlations"] = sum(r["rho"] is None for r in result)
     else:
         from benchmarks import records_for

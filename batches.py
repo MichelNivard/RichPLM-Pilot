@@ -8,7 +8,9 @@ import torch
 
 from fetch import sha256
 from protocol import (
-    BUCKETS,
+    DEFAULT_CONTEXT,
+    check_model_settings,
+    context_buckets,
     CS219_STATES,
     LENGTH_GROUP,
     PROFILE_NAMES,
@@ -17,6 +19,8 @@ from protocol import (
 
 
 class Corpus:
+    context = DEFAULT_CONTEXT
+
     def __init__(self, path, split, geometry=None):
         path = Path(path)
         root = path / split
@@ -25,6 +29,11 @@ class Corpus:
         self.aa = np.memmap(root / "aa.bin", mode="r", dtype=np.uint8)
         self.ss = np.memmap(root / "ss.bin", mode="r", dtype=np.uint8)
         manifest = json.loads((path / "manifest.json").read_text())
+        settings = check_model_settings(manifest)
+        self.model_size = settings["model_size"]
+        self.context = settings["max_length"]
+        if np.any(self.length > self.context) or np.any(self.length <= 0):
+            raise ValueError("packed sequence length outside declared context")
         self.loss_version = pack_loss_version(manifest)
         self.profile_root = root
         self.profile_info = manifest.get("profiles", {}).get("coverage", {}).get(split)
@@ -53,7 +62,7 @@ class Corpus:
         Validation disables grouping to reproduce its original fixed-mask panel.
         """
         rng = np.random.default_rng([seed, epoch])
-        cuts = BUCKETS
+        cuts = context_buckets(self.context)
         starts, pools, sizes = [], [], []
         low = 0
         for hi in cuts:

@@ -90,8 +90,9 @@ case "$MODE" in
 import json, math, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from protocol import compile_mode, pack_loss_version
+from protocol import check_model_settings, compile_mode, pack_loss_version
 manifest = json.loads((Path(sys.argv[2]) / "manifest.json").read_text())
+check_model_settings(manifest)
 selection = manifest.get("selection", {})
 if selection.get("kind") == "production":
     options = selection["settings"]

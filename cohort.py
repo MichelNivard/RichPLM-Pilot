@@ -14,7 +14,9 @@ import numpy as np
 from budget import steady_rate
 from fetch import sha256
 from protocol import (
-    BUCKETS, CS219_STATES, LOSS_VERSION, PROFILE_VERSION, compile_mode,
+    CS219_STATES, DEFAULT_CONTEXT, DEFAULT_MODEL_SIZE, LOSS_VERSION, MODEL_SPECS,
+    PROFILE_VERSION, check_model_settings, compile_mode, context_buckets, model_settings,
+    pack_context,
     pack_loss_version, residue_histogram,
 )
 from sweep import NEAR_PEAK, confirmed, write_table
@@ -56,6 +58,7 @@ def measured_budget(calibration, source, hours, efficiency, active_hours, loss_v
             if overhead[arm] >= chunk:
                 raise ValueError("calibration overhead exceeds the requested segment length")
         settings = {k: record[k] for k in ("pack", "geo", "batch", "loss_version", "gpu")}
+        settings.update(model_settings(record))
         settings["compile"] = record.get("compile", False)
         if compile_mode(record["gpu"], settings["compile"]) == "blocks":
             settings["compile_mode"] = "blocks"
@@ -103,11 +106,14 @@ def preferred_layout(layouts, deadline):
     )
 
 
-def updates(lengths, batch):
+def updates(lengths, batch, context=DEFAULT_CONTEXT):
     # Mirror Corpus.batches, including one partial tail per nonempty bucket.
-    counts = np.bincount(lengths, minlength=513).cumsum()
+    cuts = context_buckets(context)
+    counts = np.bincount(lengths, minlength=context + 1).cumsum()
+    if counts[0] or len(counts) != context + 1:
+        raise ValueError("protein length outside declared context")
     low = total = 0
-    for high in BUCKETS:
+    for high in cuts:
         size = max(1, batch // high)
         total += (int(counts[high] - counts[low]) + size - 1) // size
         low = high
@@ -226,6 +232,8 @@ def materialize(pool, out, indices, info, profile_root=None):
 
     report = dict(
         revision=parent["revision"],
+        max_length=pack_context(parent),
+        model_size=info.get("settings", {}).get("model_size", DEFAULT_MODEL_SIZE),
         splits=splits,
         selection=info,
         train_aa_3di_counts=aa_ss_counts.tolist(),
@@ -239,6 +247,7 @@ def materialize(pool, out, indices, info, profile_root=None):
         report["profiles"] = profiles.attach(
             profile_root, pool, out, selected, info["source"]["profiles"]
         )
+    check_model_settings(report)
     pack_loss_version(report)  # Reject a conflicting calibration before publishing the pack.
     (out / "manifest.json").write_text(json.dumps(report, indent=2, sort_keys=True))
     if "cs219_states" in parent:
@@ -253,6 +262,10 @@ def main():
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--calibration-size", type=int)
     mode.add_argument("--calibration", type=Path)
+    p.add_argument(
+        "--model-size", type=str.lower, choices=tuple(MODEL_SPECS),
+        help="encoder for calibration (default 100m). Production inherits the calibrated size",
+    )
     p.add_argument("--seed", type=int, default=7)
     p.add_argument(
         "--profiles",
@@ -308,6 +321,7 @@ def main():
     order = np.flatnonzero(allowed).astype(np.int32)
     np.random.default_rng(a.seed).shuffle(order)
     parent = json.loads((a.pool / "manifest.json").read_text())
+    context = pack_context(parent)
     loss_version = pack_loss_version(parent)
     if a.profiles:
         if "profile_key_sha256" not in parent or "cs219_states" not in parent:
@@ -328,6 +342,9 @@ def main():
             p.error("calibration size must be positive")
         rows = order[: a.calibration_size]
         info["kind"] = "calibration"
+        info["settings"] = model_settings(
+            dict(model_size=a.model_size or DEFAULT_MODEL_SIZE, max_length=context)
+        )
     else:
         requested = a.calibration / "layouts.txt"
         if (a.calibration / "sweep.json").exists():
@@ -349,6 +366,10 @@ def main():
             budget, measured = measured_budget(
                 path, source, a.hours_per_arm, a.efficiency, available, loss_version, a.chunk_hours
             )
+            if measured["settings"]["max_length"] != context:
+                p.error("calibration context differs from the candidate pool")
+            if a.model_size and a.model_size != measured["settings"]["model_size"]:
+                p.error("requested model size differs from calibration")
             if requested.exists():
                 label = str(measured["settings"]["gpus"])
                 if measured["settings"]["compile"]:
@@ -369,7 +390,7 @@ def main():
                     residues=total,
                     residue_budget=budget,
                     slower_arm_per_gpu_s=min(measured["rates"].values()) / gpus,
-                    optimizer_updates=updates(lengths[:n], measured["settings"]["batch"]),
+                    optimizer_updates=updates(lengths[:n], measured["settings"]["batch"], context),
                     projected_wall_hours_by_arm=wall,
                     projected_calendar_hours_by_arm={
                         arm: t + math.ceil(t / a.chunk_hours) * a.queue_hours_per_job

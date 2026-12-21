@@ -9,7 +9,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from protocol import BUCKETS, LOSS_VERSION, PROFILE_VERSION
+from protocol import LOSS_VERSION, PROFILE_VERSION, context_buckets
 from batches import Corpus
 from model import Preset, ProteinTransformer
 from objectives import LONG_RANGE, corrupt, full_predictions, pair_errors, protein_mean, profile_kl
@@ -82,11 +82,13 @@ def main():
     data = Corpus(args.pack, "train", args.pack / "geometry")
     torch.manual_seed(7)
     profiles = data.loss_version == PROFILE_VERSION
-    model = ProteinTransformer(Preset(), profiles=profiles).train().requires_grad_(False)
+    preset = Preset.for_size(data.model_size, data.context)
+    buckets = context_buckets(data.context)
+    model = ProteinTransformer(preset, profiles=profiles).train().requires_grad_(False)
     seen = defaultdict(int)
     results = []
     for step, rows in enumerate(data.batches(7, 0, args.padded_tokens)):
-        upper = next(n for n in BUCKETS if n >= data.length[rows].max())
+        upper = next(n for n in buckets if n >= data.length[rows].max())
         if seen[upper] >= args.per_bin or len(rows) < args.padded_tokens // upper:
             continue
         batch = data.get(rows, True, True, "cpu", want_cs219=True, want_profiles=profiles)
@@ -94,7 +96,7 @@ def main():
         seen[upper] += 1
         results.append(result)
         print(json.dumps(dict(bucket=upper, **result)), flush=True)
-        if len(results) == len(BUCKETS) * args.per_bin or len(results) == args.max_batches:
+        if len(results) == len(buckets) * args.per_bin or len(results) == args.max_batches:
             break
     if not results:
         raise ValueError("no full batches for this audit")

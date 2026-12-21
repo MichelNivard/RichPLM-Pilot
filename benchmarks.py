@@ -17,6 +17,7 @@ from collections import Counter
 from pathlib import Path
 
 from fetch import sha256
+from protocol import DEFAULT_CONTEXT
 
 AA = "ACDEFGHIKLMNPQRSTVWY"
 Z = "https://zenodo.org/records/15293562/files/"
@@ -144,6 +145,24 @@ def fetch(cache):
             raise ValueError(f"source digest mismatch: {dest}")
 
 
+def assay_context(length, first, last, context=DEFAULT_CONTEXT):
+    """Classify a panel using its inclusive endpoints and the encoder's window."""
+    if length <= context:
+        return "full"
+    return "one_window" if last - first < context else "multi_window"
+
+
+def dms_audit(catalog, context):
+    """Recompute strata for the selected window without changing the catalog hash."""
+    counts = Counter()
+    with (catalog / "assays.tsv").open() as f:
+        for row in csv.DictReader(f, delimiter="\t"):
+            group = "panel" if row["in_panel"] == "1" else "outside_panel"
+            kind = assay_context(int(row["length"]), int(row["first"]), int(row["last"]), context)
+            counts[group + "_" + kind] += 1
+    return dict(counts)
+
+
 def dms(cache, root, add):
     rx = re.compile(f"([{AA}])([0-9]+)([{AA}])")
     counts = Counter()
@@ -197,11 +216,9 @@ def dms(cache, root, add):
                         w.writerow((assay, i, alt, score))
             if n != int(row["DMS_number_single_mutants"]):
                 raise ValueError(f"single mutant count mismatch: {assay}")
-            context = (
-                "full"
-                if len(seq) <= 512
-                else ("one_window" if upper - lower < 512 else "multi_window")
-            )
+            # Keep the original 512-residue labels in the shared screening catalog.
+            # At evaluation time the checkpoint determines each assay's stratum.
+            context = assay_context(len(seq), lower, upper)
             a.writerow(
                 (
                     assay,

@@ -16,7 +16,7 @@ import pyarrow.parquet as pq
 from fetch import download_verified, sha256
 from geometry import centered_coordinates
 from pack import AA
-from protocol import CS219_STATES
+from protocol import CONTEXTS, CS219_STATES, DEFAULT_CONTEXT
 from profiles import KEY, signature
 
 
@@ -109,7 +109,9 @@ def aligned_rows(path, expected_rows):
             )
 
 
-def build_pool(cache, root, revision, shards):
+def build_pool(cache, root, revision, shards, context=DEFAULT_CONTEXT):
+    if type(context) is not int or context not in CONTEXTS:
+        raise ValueError(f"unsupported context {context}, expected one of {CONTEXTS}")
     report = dict(
         dataset=DATASET,
         revision=revision,
@@ -120,6 +122,9 @@ def build_pool(cache, root, revision, shards):
         invalid=0,
         duplicates=0,
     )
+    # Keep default pool hashes (and existing holdout screens) byte-compatible.
+    if context != DEFAULT_CONTEXT:
+        report["max_length"] = context
     with ExitStack() as stack:
         db = sqlite3.connect(root / "identity.sqlite")
         stack.callback(db.close)
@@ -152,8 +157,8 @@ def build_pool(cache, root, revision, shards):
                 split = SPLITS[bucket] if bucket < 2 else "train"
                 stats = report["splits"][split]
                 key = hashlib.sha256(amino).digest()  # screen.py hashes the encoded AA bytes.
-                start = int.from_bytes(key[:8], "little") % max(1, len(amino) - 511)
-                length = min(len(amino), 512)
+                length = min(len(amino), context)
+                start = int.from_bytes(key[:8], "little") % (len(amino) - length + 1)
                 inserted = db.execute(
                     "INSERT OR IGNORE INTO ids VALUES(?,?,?,?,?)",
                     (key, split, stats["rows"], start, length),
@@ -192,6 +197,13 @@ def main():
     parser.add_argument("out", type=Path)
     parser.add_argument("--revision", default=REVISION, help="immutable Hugging Face commit SHA")
     parser.add_argument(
+        "--context",
+        type=int,
+        choices=CONTEXTS,
+        default=DEFAULT_CONTEXT,
+        help="maximum residues per protein across all tracks (default: %(default)s)",
+    )
+    parser.add_argument(
         "--max-shards", type=int, help="limit to a verified prefix for a wiring check"
     )
     args = parser.parse_args()
@@ -205,7 +217,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.out.parent) as tmp:
         root = Path(tmp) / "pool"
         root.mkdir()
-        report = build_pool(cache, root, args.revision, shards)
+        report = build_pool(cache, root, args.revision, shards, context=args.context)
         root.rename(args.out)
     print(json.dumps(report["splits"]))
 

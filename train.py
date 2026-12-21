@@ -18,16 +18,21 @@ from fetch import sha256
 from model import Preset, ProteinTransformer
 from objectives import step_loss
 from protocol import (
+    DEFAULT_MODEL_SIZE,
     DEFAULT_PADDED_TOKENS,
     GEOMETRY,
     H200_PADDED_TOKENS,
     LENGTH_GROUP,
+    MODEL_SPECS,
     OPTIONAL,
     PRIMARY,
     PROFILE_VERSION,
     TOKEN_HEADS,
+    check_model_settings,
     compile_mode,
     is_h200,
+    model_batch,
+    model_peak_lr,
 )
 from validation import PERCENT, ValidationCurve
 
@@ -42,17 +47,20 @@ def stress_rows(data, batch):
     """Fill the longest bucket with real geometry, repeating only during warmup."""
     import numpy as np
 
-    candidates = np.flatnonzero((data.length == 512) & (data.ptr >= 0))
+    context = data.context
+    if batch < context:
+        raise ValueError("stress batch must fit at least one full context")
+    candidates = np.flatnonzero((data.length == context) & (data.ptr >= 0))
     rows = []
     for row in candidates:
         start = int(data.ptr[row])
-        if np.isfinite(data.xyz[start : start + 512]).all(1).sum() >= 2:
+        if np.isfinite(data.xyz[start : start + context]).all(1).sum() >= 2:
             rows.append(row)
-            if len(rows) == batch // 512:
+            if len(rows) == batch // context:
                 break
     if not rows:
-        raise ValueError("batch sweep needs a 512-residue crop with confident coordinates")
-    return np.resize(np.asarray(rows), batch // 512)
+        raise ValueError(f"batch sweep needs a {context}-residue crop with confident coordinates")
+    return np.resize(np.asarray(rows), batch // context)
 
 
 def peak_memory(device, world):
@@ -71,8 +79,10 @@ def peak_memory(device, world):
     return dict(zip(("peak_allocated_gib", "peak_reserved_gib", "peak_fraction"), stats.tolist()))
 
 
-def default_budget(gpu, world, calibration):
+def default_budget(gpu, world, calibration, size=DEFAULT_MODEL_SIZE):
     """The CLI accepts a global budget. Sweep rows already include the GPU count."""
+    if size != DEFAULT_MODEL_SIZE:
+        return model_batch(size)
     if is_h200(gpu):
         return H200_PADDED_TOKENS if calibration else H200_PADDED_TOKENS * world
     if calibration:
@@ -93,6 +103,10 @@ def main():
         help="common total non-padding residue presentations",
     )
     parser.add_argument("--padded-tokens", type=int, help="global padded tokens per step (production follows calibration)")
+    parser.add_argument(
+        "--model-size", type=str.lower, choices=tuple(MODEL_SPECS),
+        help="for standalone packs only. Calibration and production follow the cohort",
+    )
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument(
         "--distance-mode",
@@ -122,16 +136,24 @@ def main():
     parser.add_argument(
         "--sweep",
         action="store_true",
-        help="disposable calibration, including 512-residue memory stress",
+        help="disposable calibration, including maximum-context memory stress",
     )
     args = parser.parse_args()
+    manifest = json.loads((args.pack / "manifest.json").read_text())
+    selection = manifest.get("selection", {})
+    settings = check_model_settings(manifest)
+    context = settings["max_length"]
+    size = args.model_size or settings["model_size"]
+    if selection.get("kind") in ("calibration", "production") and size != settings["model_size"]:
+        parser.error("model size is fixed by the cohort. Make a new calibration pack to change it")
+    peak_lr = model_peak_lr(size)
     if args.sweep and (
         not args.calibration
-        or (args.padded_tokens is not None and args.padded_tokens < 512)
+        or (args.padded_tokens is not None and args.padded_tokens < context)
         or args.arm not in PRIMARY
         or args.distance_mode == "sampled"
     ):
-        parser.error("sweep requires full-distance primary calibration and at least 512 tokens")
+        parser.error(f"sweep requires full-distance primary calibration and at least {context} tokens")
     if args.geometry is None and (args.pack / "geometry/manifest.json").is_file():
         args.geometry = args.pack / "geometry"
     if args.arm in GEOMETRY and not args.geometry:
@@ -155,15 +177,13 @@ def main():
     gpu = torch.cuda.get_device_name(device) if use_cuda else "CPU"
     torch.manual_seed(args.seed)
     torch.set_float32_matmul_precision("high")
-    preset = Preset(32, 2, 4, 128, 8) if args.tiny else Preset()
+    preset = (
+        Preset(32, 2, 4, 128, 8, context) if args.tiny else Preset.for_size(size, context)
+    )
     data = Corpus(args.pack, "train", args.geometry)
     if args.arm in OPTIONAL and (data.loss_version < 5 or args.calibration):
         parser.error("optional arms require a UniRef30 pack with loss version 5 or later")
     profiles = data.loss_version == PROFILE_VERSION
-    model = ProteinTransformer(preset, cs219=data.loss_version >= 4, profiles=profiles).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=0.01, fused=use_cuda)
-    manifest = json.loads((args.pack / "manifest.json").read_text())
-    selection = manifest.get("selection", {})
     if selection.get("kind") == "production" and not args.calibration:
         if data.loss_version >= 4 and args.arm not in PRIMARY + OPTIONAL:
             parser.error("invalid UniRef30 production arm")
@@ -191,14 +211,19 @@ def main():
         if use_cuda and gpu != expected["gpu"]:
             parser.error("production GPU model differs from calibration")
     if args.padded_tokens is None:
-        args.padded_tokens = default_budget(gpu, world, args.calibration)
+        args.padded_tokens = default_budget(gpu, world, args.calibration, size)
     if args.compile is None:
         args.compile = is_h200(gpu)
     mode = compile_mode(gpu, args.compile)
     if rank == 0:
-        print(f"GPU={gpu} global_padded_tokens={args.padded_tokens} mode={mode}", flush=True)
+        print(
+            f"GPU={gpu} size={size} context={context} peak_lr={peak_lr} "
+            f"global_padded_tokens={args.padded_tokens} mode={mode}", flush=True,
+        )
     if args.arm in GEOMETRY and not (data.ptr >= 0).any():
         raise ValueError("no coordinate coverage; inspect the join before training")
+    model = ProteinTransformer(preset, cs219=data.loss_version >= 4, profiles=profiles).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=peak_lr, weight_decay=0.01, fused=use_cuda)
     signature = dict(
         arm=args.arm,
         loss_version=data.loss_version,
@@ -211,6 +236,8 @@ def main():
         pack=sha256(args.pack / "manifest.json"),
         geo=sha256(args.geometry / "manifest.json") if args.geometry else None,
     )
+    if size != DEFAULT_MODEL_SIZE:
+        signature["peak_lr"] = peak_lr
     # Omit the key for eager runs to preserve old checkpoints and validation curves.
     if args.compile:
         signature["compile"] = True
@@ -336,7 +363,7 @@ def main():
                 if progress < 0.03
                 else 0.1 + 0.9 * (1 + math.cos(math.pi * (progress - 0.03) / 0.97)) / 2
             )
-            optimizer.param_groups[0]["lr"] = 3e-4 * ratio
+            optimizer.param_groups[0]["lr"] = peak_lr * ratio
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_cuda):
                 loss, parts = (
@@ -380,6 +407,7 @@ def main():
                     tokens=tokens,
                     proteins=proteins,
                     tokens_s=(tokens - previous_tokens) / (now - mark),
+                    lr=optimizer.param_groups[0]["lr"],
                     peak_GiB=torch.cuda.max_memory_allocated(device) / 2**30 if use_cuda else 0,
                     **{key: float(val) for key, val in parts.items()},
                 )
@@ -408,6 +436,9 @@ def main():
                         gpus=world,
                         gpu=gpu,
                         tiny=args.tiny,
+                        model_size=size,
+                        max_length=context,
+                        peak_lr=peak_lr,
                         compile=bool(args.compile),
                         tokens=tokens - initial_tokens,
                         batch=args.padded_tokens,

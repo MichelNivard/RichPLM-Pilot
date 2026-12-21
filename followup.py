@@ -7,7 +7,10 @@ import sys
 from pathlib import Path
 
 from fetch import sha256
-from protocol import LENGTH_GROUP, OPTIONAL, PRIMARY, compile_mode, pack_loss_version
+from protocol import (
+    DEFAULT_MODEL_SIZE, LENGTH_GROUP, OPTIONAL, PRIMARY, check_model_settings,
+    compile_mode, pack_loss_version,
+)
 
 LIMIT = 200  # GPU-hours per prerequisite, inclusive
 
@@ -86,6 +89,7 @@ def verify_finals(pack, geo, runs, arms):
         or not 0 < selection["hours_per_arm"] <= 400
     ):
         raise ValueError("follow-up requires a current production cohort")
+    settings = check_model_settings(manifest)
     expected = dict(
         pack=sha256(pack / "manifest.json"),
         geo=sha256(geo / "manifest.json"),
@@ -94,8 +98,10 @@ def verify_finals(pack, geo, runs, arms):
         tokens=split["tokens"],
         loss_version=version,
         length_group=LENGTH_GROUP,
-        preset=Preset().to_dict(),
+        preset=Preset.for_size(settings["model_size"], settings["max_length"]).to_dict(),
     )
+    if settings["model_size"] != DEFAULT_MODEL_SIZE:
+        expected["peak_lr"] = settings["peak_lr"]
     if options.get("compile"):
         expected["compile"] = True
     blocks = compile_mode(options["gpu"], options.get("compile", False)) == "blocks"

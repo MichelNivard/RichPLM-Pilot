@@ -1,8 +1,31 @@
 # RichPLM Pilot
 
-Does predicting structure and evolutionary context improve a protein language model at the same sequence exposure? Two 114M-parameter encoders start with the same weights and see the same corrupted amino-acid sequences. The baseline predicts masked amino acids. **The default joint model (v9) averages five losses** for masked amino acids, observed 3Di, CS219, global log distance and long-range log distance. Both models need only amino acids at inference.
+Does predicting structure and evolutionary context improve a protein language model at the same sequence exposure? Two identical encoders start with the same weights and see the same corrupted amino-acid sequences. The baseline predicts masked amino acids. **The default joint model (v9) averages five losses** for masked amino acids, observed 3Di, CS219, global log distance and long-range log distance. Both models need only amino acids at inference.
 
 The [base dataset](https://huggingface.co/datasets/MichelNivard/uniref30-afdb-3di-cs219-ca) supplies every default target. CS219 already encodes evolutionary context as discrete states. The default workflow skips the companion PSSM download and join. [Optional v10 preparation](#optional-v10-profile-supervision) adds two distributional targets.
+
+## Choose model size and context
+
+Set these two variables before step 1. Omitting both keeps the original **100M preset and 512 residues**. For the largest option, use `size=1b` and `context=1024`.
+
+```bash
+size=100m      # 100m, 200m, 400m, 600m or 1b
+context=512    # 512, 768 or 1024 residues
+```
+
+All 15 combinations use the same [UniRef30–AFDB dataset](https://huggingface.co/datasets/MichelNivard/uniref30-afdb-3di-cs219-ca) and five-loss default. Size labels are rounded. Parameter counts below include all five-loss heads at the 512-residue setting. Longer contexts add one learned vector and one distance bias per extra position.
+
+| Size | Parameters | Layers | Width | Heads | Peak learning rate | Reference padded tokens |
+|---|---:|---:|---:|---:|---:|---:|
+| `100m` (default) | 114.2M | 16 | 768 | 12 | 0.0003 | Original hardware defaults |
+| `200m` | 202.6M | 16 | 1,024 | 16 | 0.0003 | 49,152 |
+| `400m` | 404.2M | 32 | 1,024 | 16 | 0.0003 | 30,720 |
+| `600m` | 631.0M | 32 | 1,280 | 20 | 0.0003 | 24,576 |
+| `1b` | 1,021.6M | 36 | 1,536 | 24 | 0.0001 | 15,360 |
+
+The Anvil memory scan for each larger model starts from a range around its H200 reference batch. The 1B runs at 768 and 1,024 stopped with non-finite gradient norms at a peak rate of 0.0003. Both repeated trials completed at 0.0001. Check loss and gradients through warmup on the actual schedule. The trials do not establish full-run stability.
+
+**Where the settings take effect.** Step 1 passes `--context` to `uniref.py` before cropping. Step 2 passes `--model-size` to `cohort.py` when building the calibration pack. Training, evaluation and restart then use the saved choices. To change only the model size, reuse the pool, catalog and screen from the same revision and context, with fresh calibration, production and run directories. Changing context requires a fresh pool and screen. The downloaded Parquet cache can be reused. A 512-residue pack cannot recover discarded residues. If you have existing packs, their paths remain valid. Missing size and context fields default to `100m` and 512.
 
 ## Running on Anvil
 
@@ -33,7 +56,7 @@ MLM selects 15% of positions for mask/random/keep corruption. The 3Di and CS219 
 
 For a true distance of 120 Å between positions at least 24 residues apart, the two terms use targets of 64 Å and 120 Å respectively. Each term averages over eligible pairs within each crop and then over eligible crops. The previous long-range loss in linear distance units has been removed from every training path. [Matched A100 results and H200 precision comparison](EXPERIMENT.md#evidence-from-the-5m-runs)
 
-**The same backbone in every arm.** All runs instantiate the same 16-layer, 768-wide bidirectional Transformer, including the same heads within each protocol. Each layer has 12 full attention heads and a 3,072-wide feed-forward network, with pre-layer normalization, learned positions and a single residual stream. The control activates only the amino-acid classifier. The joint arm activates all objectives from the first update.
+**The same backbone in every arm.** Within a run, all arms instantiate the selected bidirectional Transformer and the same heads. Attention heads have width 64. Each layer has a feed-forward network four times the encoder width, with pre-layer normalization, learned positions and a single residual stream. The control activates only the amino-acid classifier. The joint arm activates all objectives from the first update.
 
 Every arm makes one pass over the same frozen training proteins, crops, batches and amino-acid masks. Slurm time limits govern checkpointing. Step 7 produces the validation MLM curves, paired external benchmarks and optional GPU-hour table.
 
@@ -54,27 +77,30 @@ python -m pip install -r requirements-prep.txt -r requirements-external.txt
 mmseqs version
 
 revision=c64a42115b909f2b8b100c0d8c72cdf97f54c886
-work=$PWD/work/$revision-v9
+size=${size:-100m}
+context=${context:-512}
+tag=$revision-v9-$size-c$context
+work=$PWD/work/$tag
 catalog=$work/benchmarks
 pool=$work/pool
 screen=$work/screen
 cal=$work/calibration-pack
-runs=$PWD/runs/$revision-v9
-mkdir -p "$runs"
+runs=$PWD/runs/$tag
+mkdir -p "$runs" "$work"
 python benchmarks.py "$work/downloads" "$catalog"
-python uniref.py "$PWD/work/parquet" "$pool" --revision "$revision"
+python uniref.py "$PWD/work/parquet" "$pool" --revision "$revision" --context "$context"
 python screen.py "$pool" "$catalog" "$screen" --threads 8
 python external.py sequence-baseline "$catalog" "$runs/ec-sequence.json" --threads 8
 ```
 
-**To use a larger upload**, use one 40-character dataset commit for the entire experiment. The loader reads only verified shards listed by that commit, checks their SHA-256 and row counts, and ignores audit tables and pending uploads. Rerun an interrupted preparation command to reuse cached downloads. To include a later upload, change `revision` before setting the paths and repeat from step 1 with fresh outputs. There is no 15M ceiling. The maximum is the entire eligible, screened training split available at that revision. For a small wiring check use `--max-shards 1` on `uniref.py` with fresh paths. Limited shards are unsuitable for estimating population coverage.
+**To use a larger upload**, use one 40-character dataset commit for the entire experiment. For example, [this later snapshot](https://huggingface.co/datasets/MichelNivard/uniref30-afdb-3di-cs219-ca/blob/baac02074d74558ba966f6f2b93b59044912424b/build/manifest.json) has 23,375,597 verified rows in 269 shards. Set `revision=baac02074d74558ba966f6f2b93b59044912424b` in place of the step 1 revision to use it. The loader reads only verified shards listed by that commit, checks their SHA-256 and row counts, and ignores audit tables and pending uploads. Rerun an interrupted preparation command to reuse cached downloads. To include a later upload, change `revision` before setting the paths and repeat from step 1 with fresh outputs. There is no 15M ceiling. The maximum is the entire eligible, screened training split available at that revision. For a small wiring check use `--max-shards 1` on `uniref.py` with fresh paths. Limited shards are unsuitable for estimating population coverage.
 
-The source publishes a single collection. We deduplicate full sequences, exclude noncanonical chains and chains shorter than 30, and assign validation and test by stable full-sequence hash (about one in 10,000 each). Every track uses the same deterministic crop up to 512 residues. The external screen uses full chains. It excludes exact matches and MMseqs2 hits with ≥30% identity covering ≥80% of both chains against all four external test panels. Short shared domains can escape this screen.
+The source publishes a single collection. We deduplicate full sequences, exclude noncanonical chains and chains shorter than 30, and assign validation and test by stable full-sequence hash (about one in 10,000 each). Every track uses the same deterministic crop up to the selected context. The external screen uses full chains. It excludes exact matches and MMseqs2 hits with ≥30% identity covering ≥80% of both chains against all four external test panels. Short shared domains can escape this screen.
 
 ## 2. Build the calibration pack
 
 ```bash
-python cohort.py "$pool" "$screen" "$cal" --calibration-size 100000
+python cohort.py "$pool" "$screen" "$cal" --calibration-size 100000 --model-size "$size"
 calgeo=$cal/geometry
 ```
 
@@ -109,7 +135,7 @@ This submits **only the four calibration jobs**. The single-GPU scan runs first.
 
 Two of the 20 calibration GPU-hours stay in reserve. Jobs exit when their trials finish. The launcher records job IDs, GPU counts and wall minutes in `$runs/calibrate/submissions.tsv`.
 
-1. **Find what fits.** The joint arm tries 4,096, 8,192, 16,384, 32,768, 65,536, 98,304 and 147,456 padded tokens **per GPU** in each mode. Each trial starts a fresh process. Two batches of real 512-residue crops stress memory, including a second update with AdamW state allocated. A CUDA out-of-memory error ends the search for larger batches in that mode. Other failures are reported separately.
+1. **Find what fits.** At the default size and context, the joint arm tries 4,096, 8,192, 16,384, 32,768, 65,536, 98,304 and 147,456 padded tokens **per GPU** in each mode. Each trial starts a fresh process. For larger models, the scan tries ¼, ½, ¾, 1, 1¼, 1½ and 2 times the reference batch, rounded to whole crops per GPU. Two batches of real maximum-length crops stress memory, including a second update with AdamW state allocated. A CUDA out-of-memory error ends the search for larger batches in that mode. Other failures are reported separately.
 2. **Find what runs fastest.** The single-GPU scan budgets 14 minutes per trial. After the first ten steps, measure actual residues processed per second on the usual mix of lengths, excluding padding. Require at least 60 seconds of measurements and peak PyTorch reserved memory ≤90% of device capacity on every GPU. The margin leaves room for variation and memory used outside PyTorch. The largest tested batch is a lower bound on what fits if the scan never exhausts memory.
 3. **Check scaling and confirm.** For each mode, the two- and four-GPU jobs test up to two safe sizes from the scan, including the size nearest to preserving the single-GPU global batch. For each GPU count, consider settings reaching at least 95% of the best safe joint throughput per GPU. On H200, prefer compiled BF16 at 147,456 padded tokens per GPU if it qualifies. Otherwise prefer the smallest qualifying global batch. Confirm the selected setting separately for joint and MLM, allowing 44 minutes per arm on one GPU and 29 minutes per arm on two or four. All slots include startup. Calibration weights are discarded.
 
@@ -123,9 +149,9 @@ The report shows the largest completed batch, largest batch with 10% memory head
 
 **Training uses native PyTorch.** Both arms use CUDA BF16 autocast, fused AdamW and, for multi-GPU jobs, DistributedDataParallel with NCCL. Within each length bucket the trainer groups training examples into 16-residue bands to reduce padding, with shuffled batch order and randomized partial batches. Validation retains the original grouping and fixed masks. On H100 and H200, compiled trials use [torch.compile](https://docs.pytorch.org/docs/stable/generated/torch.compile.html) with dynamic shapes for the repeated transformer blocks. Attention uses PyTorch scaled dot-product attention. Heads, losses, distributed reductions and evaluation stay eager. Production follows the calibration manifest. Keep the PyTorch and CUDA environment consistent.
 
-**Interpreting the batch size.** In `train.py` and the production manifest, the token budget is global. For example, 147,456 tokens per GPU across two GPUs is 294,912 per update. A local run without a production plan or calibration flag defaults to compiled BF16 at 147,456 tokens per H200. For other hardware the unplanned batch defaults to 98,304 global tokens and eager execution. Use `--padded-tokens` and `--compile` or `--no-compile` to override those local settings. Production enforces the measured GPU model, GPU count, batch size and compilation setting.
+**Interpreting the batch size.** In `train.py` and the production manifest, the token budget is global. For example, 147,456 tokens per GPU across two GPUs is 294,912 per update. A local `100m` run without a production plan or calibration flag defaults to compiled BF16 at 147,456 tokens per H200. The same preset uses 98,304 global tokens and eager execution on other hardware. Larger presets use the reference token count in the table as a global limit for unplanned runs. Use `--padded-tokens` and `--compile` or `--no-compile` to override those local settings. Production enforces the measured GPU model, GPU count, batch size and compilation setting.
 
-**Fixed-batch alternative.** To reproduce a known configuration in a fresh run directory, replace `unset LAYOUTS PADDED_TOKENS` above with `export LAYOUTS="1 1-compiled" PADDED_TOKENS=32768`. A plain GPU count selects eager execution and the `-compiled` suffix selects compiled execution. The batch size is global, shared across the requested layouts. With `PADDED_TOKENS` unset, the fixed-batch Slurm path uses 147,456 tokens on H200, 32,768 on H100 and 8,192 on other GPUs. This path skips the automatic memory scan. It can reserve the full 20 calibration GPU-hours. Keep `LAYOUTS` unset for the recommended sweep.
+**Fixed-batch alternative.** To reproduce a known configuration in a fresh run directory, replace `unset LAYOUTS PADDED_TOKENS` above with `export LAYOUTS="1 1-compiled" PADDED_TOKENS=32768`. A plain GPU count selects eager execution and the `-compiled` suffix selects compiled execution. The batch size is global, shared across the requested layouts. With `PADDED_TOKENS` unset, fixed-batch calibration uses the reference global batch for larger models. For `100m` it uses 147,456 tokens on H200, 32,768 on H100 and 8,192 on other GPUs. This path skips the automatic memory scan. It can reserve the full 20 calibration GPU-hours. Keep `LAYOUTS` unset for the recommended sweep.
 
 **Anvil wall time and billing.** The launcher requests six CPU cores and 48 GB host memory per GPU. The two primary jobs can run concurrently. At the full 400 GPU-hours per arm and a 48-hour job limit, the reservations are as follows.
 
@@ -156,6 +182,7 @@ python - "$pack" "$geo" <<'PYCODE'
 import json, sys
 from pathlib import Path
 pack, geo = [json.loads((Path(p) / "manifest.json").read_text()) for p in sys.argv[1:]]
+print("Model and context", pack.get("model_size", "100m"), pack.get("max_length", 512))
 print("Frozen training split", pack["splits"]["train"])
 print("Selection and calibration", pack["selection"])
 print("Actual coordinate coverage", geo["coverage"])
@@ -183,21 +210,24 @@ The planner accounts for each queue entry and can reduce the cohort equally for 
 ```bash
 server=USER@CLUSTER
 project=/path/to/shared/RichPLM-Pilot
-ssh "$server" "mkdir -p '$project/work/$revision-v9' '$project/runs/$revision-v9'"
+ssh "$server" "mkdir -p '$project/work/$tag' '$project/runs/$tag'"
 git archive HEAD | ssh "$server" "tar -x -C '$project'"
-rsync -a --partial --exclude=identity.sqlite "$cal" "$server:$project/work/$revision-v9/"
+rsync -a --partial --exclude=identity.sqlite "$cal" "$server:$project/work/$tag/"
 # After calibration on the server:
-rsync -a --include='*/' --include=sweep.json --include=done.json --include=trials.csv --include=submissions.tsv --include=layouts.txt --include=calibration.json --include=steps.jsonl --exclude='*' "$server:$project/runs/$revision-v9/calibrate/" "$runs/calibrate/"
+rsync -a --include='*/' --include=sweep.json --include=done.json --include=trials.csv --include=submissions.tsv --include=layouts.txt --include=calibration.json --include=steps.jsonl --exclude='*' "$server:$project/runs/$tag/calibrate/" "$runs/calibrate/"
 # After step 4 on the workstation:
-rsync -a --partial --exclude=identity.sqlite "$pack" "$catalog" "$server:$project/work/$revision-v9/"
-rsync -a "$runs/ec-sequence.json" "$server:$project/runs/$revision-v9/"
+rsync -a --partial --exclude=identity.sqlite "$pack" "$catalog" "$server:$project/work/$tag/"
+rsync -a "$runs/ec-sequence.json" "$server:$project/runs/$tag/"
 ```
 
-In a new server shell, set the same `revision` and Slurm `account` as above, then restore the paths from the project root.
+In a new server shell, set the same `revision`, `size`, `context` and Slurm `account` as above, then restore the paths from the project root.
 
 ```bash
-work=$PWD/work/$revision-v9
-runs=$PWD/runs/$revision-v9
+size=${size:-100m}
+context=${context:-512}
+tag=$revision-v9-$size-c$context
+work=$PWD/work/$tag
+runs=$PWD/runs/$tag
 catalog=$work/benchmarks
 cal=$work/calibration-pack
 calgeo=$cal/geometry
@@ -207,14 +237,14 @@ geo=$pack/geometry
 
 ### Optional v10 profile supervision
 
-Skip this section for the default five losses. To train with seven losses, choose fresh `-v10` work and run paths **before step 1**, including in the workstation transfer commands. Reuse an existing compatible pool and screen by pointing `pool` and `screen` to them. The pool must have `profile_keys.bin` for every split. Keep the same companion snapshot for calibration and production.
+Skip this section for the default five losses. To train with seven losses, substitute `v10` for `v9` in the tag **before step 1**, including in the workstation transfer commands. Reuse an existing compatible pool and screen by pointing `pool` and `screen` to them. The pool must have `profile_keys.bin` for every split. Keep the same companion snapshot for calibration and production.
 
 In step 2, replace the calibration pack commands with the following.
 
 ```bash
 profiles=$work/profiles
 python profiles.py "$profiles"
-python cohort.py "$pool" "$screen" "$cal" --calibration-size 100000 --profiles "$profiles"
+python cohort.py "$pool" "$screen" "$cal" --calibration-size 100000 --model-size "$size" --profiles "$profiles"
 calgeo=$cal/geometry
 ```
 
@@ -299,7 +329,7 @@ bash submit.sh external "$account" "$pack" "$geo" "$runs"
 | DeepLoc 2.0 localization | Fit eight prespecified one-vs-rest logistic classifiers on the published training set and score the shared HPA compartments by macro and class-specific average precision. |
 | TAPE remote homology | Rank training fold centroids by cosine similarity. Report top-1 and top-5 fold accuracy separately for the family, superfamily and fold holdouts. |
 
-**ProteinGym coverage.** The catalog audits all 217 published substitution assays and all 696,311 measured single substitutions. Its scoring panel contains 145 human, other eukaryotic and selected microbial assays. It excludes viral, selected host-interaction and other out-of-panel assays. The full-context panel contains 113 assays and 271,730 measurements, including 23 activity assays. Another 20 assays use a single window covering all assayed sites, and 12 use multiple windows. Both arms use identical wild-type context. Each masked position is evaluated once per sequence/window within an arm and supplies all measured alternatives. The saved results are aggregate assay correlations. `assays.tsv` gives the eligibility decision and length for every assay.
+**ProteinGym coverage.** The catalog audits all 217 published substitution assays and all 696,311 measured single substitutions. Its scoring panel contains 145 human, other eukaryotic and selected microbial assays. It excludes viral, selected host-interaction and other out-of-panel assays. With the default 512 residues, the full-context panel contains 113 assays and 271,730 measurements, including 23 activity assays. Another 20 assays use a single window covering all assayed sites, and 12 use multiple windows. For larger contexts the scoring job recomputes these groups from the checkpoint. The shared catalog retains the original 512-residue labels. Both arms use identical wild-type context. Each masked position is evaluated once per sequence/window within an arm and supplies all measured alternatives. The saved results are aggregate assay correlations. `assays.tsv` gives the eligibility decision and length for every assay.
 
 **Embedding coverage.** Training and test proteins with noncanonical residues are counted separately in the catalog manifest. The canonical EC test set has 391 proteins, the HPA test set has 1,717, and TAPE has 718 fold-holdout examples. Exact copies of a task's test sequences are removed from its labelled reference set. Longer proteins are tiled with overlapping context and each residue is counted once when pooling. Full-context and windowed results are reported separately. Embeddings are cached by checkpoint and catalog. Completed blocks survive interruption. External inference uses bfloat16 weights on compatible CUDA devices and float32 on CPU. These readouts measure transfer to held-out labels. A gain in experimental stability can still reflect better learned structure.
 

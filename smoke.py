@@ -19,11 +19,12 @@ from geometry import AA3
 from evaluate import Probe
 from objectives import LONG_RANGE, full_errors, protein_mean
 from pack import PROST
+from protocol import DEFAULT_CONTEXT
 
 HERE = Path(__file__).resolve().parent
 
 
-def uniref_fixture(root):
+def uniref_fixture(root, *, long_length=700, context=DEFAULT_CONTEXT):
     """Make one offline shard with both holdouts, cropped chains and missing labels."""
     from fetch import sha256
     from pack import AA
@@ -31,7 +32,7 @@ def uniref_fixture(root):
 
     rng = np.random.default_rng(42)
     sequences = ["".join(rng.choice(list(AA), size=32 + n % 24)) for n in range(48)]
-    sequences.append("".join(rng.choice(list(AA), size=700)))
+    sequences.append("".join(rng.choice(list(AA), size=long_length)))
     needed = {0, 1}
     alphabet = bytes(ord(AA[i % 20]) for i in range(256))
     while needed:
@@ -71,7 +72,11 @@ def uniref_fixture(root):
     pool = root / "pool"
     pool.mkdir()
     build_pool(
-        root, pool, "fixture", [dict(name=shard.name, rows=len(lengths), sha256=sha256(shard))]
+        root,
+        pool,
+        "fixture",
+        [dict(name=shard.name, rows=len(lengths), sha256=sha256(shard))],
+        context=context,
     )
     return pool
 

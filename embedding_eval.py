@@ -7,6 +7,7 @@ import torch
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import average_precision_score
 from benchmarks import AA, LOC, records_for
+from protocol import DEFAULT_CONTEXT
 from variant_eval import starts
 
 
@@ -14,6 +15,7 @@ from variant_eval import starts
 def embeddings(model, seqs, device, batch, out):
     # Sort by length, then batch tiles within length buckets. Persist complete blocks for restart.
     shape = (len(seqs), model.preset.width)
+    context = getattr(model.preset, "context", DEFAULT_CONTEXT)
     path = out / "vectors.npy"
     marker = out / "embedded.json"
     cursor = json.loads(marker.read_text()) if marker.exists() else 0
@@ -24,16 +26,17 @@ def embeddings(model, seqs, device, batch, out):
     )
     if mem.shape != shape or not 0 <= cursor <= len(seqs):
         raise ValueError("incompatible embedding cache")
-    for start in range(cursor, len(seqs), 512):
-        subset = seqs[start : start + 512]
+    block_size = 512  # Number of proteins per cache write, independent of residue context.
+    for start in range(cursor, len(seqs), block_size):
+        subset = seqs[start : start + block_size]
         summed = np.zeros((len(subset), shape[1]), np.float32)
         tiles = []
         for row, seq in enumerate(subset):
-            offsets = starts(len(seq))
+            offsets = starts(len(seq), context)
             # Adjacent tiles share context. Each residue contributes exactly once to the pooled vector.
-            bounds = [0] + [(a + 512 + b) // 2 for a, b in zip(offsets, offsets[1:])] + [len(seq)]
+            bounds = [0] + [(a + context + b) // 2 for a, b in zip(offsets, offsets[1:])] + [len(seq)]
             for j, lo, hi in zip(offsets, bounds, bounds[1:]):
-                tiles.append((row, seq[j : j + 512], lo - j, hi - j))
+                tiles.append((row, seq[j : j + context], lo - j, hi - j))
         for i in range(0, len(tiles), batch):
             group = tiles[i : i + batch]
             width = max(len(x[1]) for x in group)
@@ -63,6 +66,7 @@ def normalized(x):
 
 
 def evaluate(task, model, rows, device, batch, out, baseline=None):
+    context = getattr(model.preset, "context", DEFAULT_CONTEXT)
     rows = records_for(task, rows)
     seqs = sorted({r["sequence"] for r in rows}, key=lambda s: (len(s), s))
     index = {s: i for i, s in enumerate(seqs)}
@@ -79,7 +83,7 @@ def evaluate(task, model, rows, device, batch, out, baseline=None):
         dict(
             id=r["split"] + "/" + r["id"],
             split=r["split"],
-            context="full" if len(r["sequence"]) <= 512 else "windowed",
+            context="full" if len(r["sequence"]) <= context else "windowed",
         )
         for r in test
     ]

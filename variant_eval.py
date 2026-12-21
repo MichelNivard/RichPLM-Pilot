@@ -7,26 +7,30 @@ from collections import defaultdict
 import numpy as np
 import torch
 from scipy.stats import spearmanr
+from benchmarks import assay_context
+from protocol import DEFAULT_CONTEXT
 
 ALPHABET = "ACDEFGHIKLMNPQRSTVWY"
 
 
-def starts(length):
-    if length <= 512:
+def starts(length, context=DEFAULT_CONTEXT):
+    if length <= context:
         return [0]
-    return sorted(set(range(0, length - 511, 256)) | {length - 512})
+    end = length - context
+    return sorted(set(range(0, end + 1, context // 2)) | {end})
 
 
-def context_start(length, i, first, last):
-    if length <= 512:
+def context_start(length, i, first, last, context=DEFAULT_CONTEXT):
+    if length <= context:
         return 0
-    if last - first < 512:
-        return min(max((first + last - 511) // 2, 0), length - 512)
-    return min(starts(length), key=lambda j: abs(j + 255.5 - i))
+    if last - first < context:
+        return min(max((first + last + 1 - context) // 2, 0), length - context)
+    return min(starts(length, context), key=lambda j: abs(j + (context - 1) / 2 - i))
 
 
 @torch.inference_mode()
 def evaluate(model, catalog, records, device, batch_size):
+    context = getattr(getattr(model, "preset", None), "context", DEFAULT_CONTEXT)
     sequences = {r["id"]: r["sequence"] for r in records}
     with (catalog / "assays.tsv").open() as f:
         meta = {r["assay"]: r for r in csv.DictReader(f, delimiter="\t") if r["in_panel"] == "1"}
@@ -44,12 +48,14 @@ def evaluate(model, catalog, records, device, batch_size):
                 (int(r["position"]) - 1, ALPHABET.index(r["alternate"]), float(r["score"]))
                 for r in variants
             ]
-            sites = {i: (seq, context_start(len(seq), i, first, last), i) for i, _, _ in cases}
+            sites = {
+                i: (seq, context_start(len(seq), i, first, last, context), i) for i, _, _ in cases
+            }
             uncached = [key for key in sites.values() if key not in cache]
             for a in range(0, len(uncached), batch_size):
                 keys = uncached[a : a + batch_size]
                 ids = torch.tensor(
-                    [[ALPHABET.index(c) for c in seq[j : j + 512]] for _, j, i in keys],
+                    [[ALPHABET.index(c) for c in seq[j : j + context]] for _, j, i in keys],
                     device=device,
                 )
                 pos = torch.tensor([i - j for _, j, i in keys], device=device)
@@ -82,7 +88,7 @@ def evaluate(model, catalog, records, device, batch_size):
                     id=assay,
                     group=m["protein"],
                     category=m["category"],
-                    context=m["context"],
+                    context=assay_context(len(seq), first, last, context),
                     n=len(cases),
                     rho=rho,
                 )

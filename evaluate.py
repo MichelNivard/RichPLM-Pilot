@@ -19,17 +19,17 @@ from objectives import (
     profile_weight,
 )
 from torch import nn
-from protocol import CS219_STATES, GEOMETRY, PROFILE_VERSION, residue_histogram
-from validation import MaskedPanel, SEED
+from protocol import CS219_STATES, DEFAULT_CONTEXT, GEOMETRY, PROFILE_VERSION, residue_histogram
+from validation import MaskedPanel, SEED, training_stream
 
 
 class Probe(nn.Module):
-    def __init__(self, width, *, cs219=False):
+    def __init__(self, width, *, cs219=False, context=DEFAULT_CONTEXT):
         super().__init__()
         self.pair_rank = 32
         self.distance_left_head = nn.Linear(width, 32)
         self.distance_right_head = nn.Linear(width, 32)
-        self.distance_relpos_bias = nn.Embedding(512, 1)
+        self.distance_relpos_bias = nn.Embedding(context, 1)
         nn.init.zeros_(self.distance_relpos_bias.weight)
         self.heads = nn.ModuleDict({"ss": nn.Linear(width, 20)})
         if cs219:
@@ -241,7 +241,11 @@ def main():
     model.requires_grad_(False)
     torch.manual_seed(a.seed)
     train = Corpus(a.pack, "train", a.geometry)
-    probe = Probe(model.preset.width, cs219=train.loss_version >= 4).to(a.device)
+    if train.context != model.preset.context:
+        raise ValueError("checkpoint context differs from the evaluation pack")
+    probe = Probe(
+        model.preset.width, cs219=train.loss_version >= 4, context=train.context
+    ).to(a.device)
     version = ck["signature"].get("loss_version", 1)
     probe_fit(model, probe, train, a.probe_steps, a.seed, a.device, version)
     data = Corpus(a.pack, a.split, a.geometry)
@@ -278,20 +282,7 @@ def main():
         pack=ck["signature"]["pack"],
         geom=sha256(a.geometry / "manifest.json"),
         train_position=ck["position"],
-        training_stream={
-            key: ck["signature"][key]
-            for key in (
-                "seed",
-                "batch",
-                "tokens",
-                "pack",
-                "geo",
-                "compile",
-                "compile_mode",
-                "length_group",
-            )
-            if key in ck["signature"]
-        },
+        training_stream=training_stream(ck["signature"]),
         arm=ck["signature"]["arm"],
         training_loss_version=ck["signature"].get("loss_version", 1),
         checkpoint_sha256=sha256(a.checkpoint),

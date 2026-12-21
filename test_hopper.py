@@ -12,6 +12,31 @@ from train import default_budget
 
 
 class HopperTest(unittest.TestCase):
+    def test_sweep_grid_fits_full_crops_and_budget(self):
+        self.assertEqual(sweep.batch_grid("100m", 512), sweep.GRID)
+        references = {"100m": 98_304, "200m": 49_152, "400m": 30_720,
+                      "600m": 24_576, "1b": 15_360}
+        for size, limit in references.items():
+            for context in (512, 768, 1024):
+                with self.subTest(size=size, context=context):
+                    grid = sweep.batch_grid(size, context)
+                    self.assertEqual(len(grid), 7)
+                    self.assertEqual(grid, tuple(sorted(set(grid))))
+                    self.assertIn(limit, grid)
+                    self.assertTrue(all(b >= context and b % context == 0 for b in grid))
+
+    def test_sweep_rejects_mixed_architecture_and_schedule(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = dict(model_size="1b", max_length=1024, peak_lr=1e-4)
+            row = dict(gpus=1, arm="joint", batch=15_360, compile=False)
+            for change in (dict(model_size="200m"), dict(max_length=768), dict(peak_lr=3e-4)):
+                record = dict(plan, **row, device="cuda", gpu="NVIDIA H100",
+                              tiny=False, distance_mode="full", stress_tokens=30_720)
+                sweep.write(root / "calibration.json", record | change)
+                with self.assertRaisesRegex(ValueError, "unmatched sweep settings"):
+                    sweep.metrics(root, plan, row)
+
     def test_device_policy(self):
         for gpu in ("NVIDIA H200", "NVIDIA H100 80GB HBM3"):
             self.assertEqual(compile_mode(gpu, True), "blocks")
