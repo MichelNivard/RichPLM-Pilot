@@ -136,7 +136,7 @@ wc -l < "$RUNS/jobs"''',
 
     def launch(action="extend", fail=False):
         p = subprocess.run(
-            ["bash", Path(__file__).with_name("submit.sh"), action, "fake", pack, geo, runs],
+            ["bash", Path(__file__).with_name("submit.sh"), "legacy", action, "fake", pack, geo, runs],
             env=env,
             capture_output=True,
             text=True,

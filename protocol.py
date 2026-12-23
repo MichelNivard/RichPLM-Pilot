@@ -22,11 +22,26 @@ DEFAULT_MODEL_SIZE = "100m"
 LENGTH_GROUP = 16
 DEFAULT_PADDED_TOKENS = 98_304
 H200_PADDED_TOKENS = 147_456
+# The two historical arm names are internal. The public experiment selects
+# the number of objectives, including separate global and long-range terms.
+LOSS_COUNTS = (1, 5, 8)
+RUN_CONTEXT = {"100m": 512, "400m": 768, "600m": 1024, "1b": 1024}
 PRIMARY = ("mlm", "joint")
 OPTIONAL = ("distance", "tokens")
 GEOMETRY = ("joint", "distance")
 TOKEN_HEADS = ("joint", "tokens", "3di")
 FOLDCOMP_WIDTHS = {"backbone_torsion": 3, "bond_angle": 3, "sidechain_torsion": 11}
+
+
+def loss_recipe(count):
+    """Return the encoder arm, optional angle targets and fixed MLM coefficient."""
+    if count not in LOSS_COUNTS:
+        raise ValueError(f"choose from {LOSS_COUNTS}")
+    return (
+        "mlm" if count == 1 else "joint",
+        tuple(FOLDCOMP_WIDTHS) if count == 8 else (),
+        1.0 if count == 1 else 0.2,
+    )
 
 
 def foldcomp_heads(names):

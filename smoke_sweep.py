@@ -153,7 +153,7 @@ wc -l < "$RUNS/jobs"
         assert expected.items() <= cpu.items()
         assert cpu["stress_tokens"] == 2048 and cpu["steps"] == 20
         assert not list((root / "cpu").glob("*.pt"))
-        cmd = "bash", "submit.sh", "calibrate", "test", cal, geo, runs
+        cmd = "bash", "submit.sh", "legacy", "calibrate", "test", cal, geo, runs
         run(*cmd)
         run(*cmd, fail=True)
         jobs = (runs / "jobs").read_text().splitlines()
@@ -201,7 +201,7 @@ wc -l < "$RUNS/jobs"
         assert len(selected) == 2 and {r["arm"] for r in selected} == {"joint", "mlm"}
         assert all(float(r["full_pool_gpu_h"]) > 0 for r in selected)
         assert any(r["status"] == "timeout" for r in records)
-        run("bash", "submit.sh", "train", "test", prod, prod / "geometry", runs)
+        run("bash", "submit.sh", "legacy", "train", "test", prod, prod / "geometry", runs)
         training = (runs / "jobs").read_text().splitlines()[4:]
         assert training and all(f" 1 {batch} " in j for j in training)
         # Moving just outside the tolerance should change the winner.

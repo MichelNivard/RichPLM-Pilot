@@ -69,9 +69,47 @@ def probe_fit(model, probe, data, steps, seed, device, version):
         epoch += 1
 
 
+class HeldOutRows:
+    """Remap panel rows without changing any compressed-track pointers."""
+
+    def __init__(self, corpus, rows):
+        self.base = corpus
+        self.rows = np.asarray(rows)
+        self.length = corpus.length[self.rows]
+        self.ptr = corpus.ptr[self.rows]
+        self.context, self.loss_version = corpus.context, corpus.loss_version
+
+    def get(self, rows, *args, **kwargs):
+        return self.base.get(self.rows[rows], *args, **kwargs)
+
+    def foldcomp_targets(self, rows, *args):
+        return self.base.foldcomp_targets(self.rows[rows], *args)
+
+    def batches(self, seed, epoch, budget, geom_only=False, *, group_lengths=True):
+        # Reuse the length buckets on just this part of the validation split.
+        import copy
+        view = copy.copy(self.base)
+        view.length, view.ptr = self.length, self.ptr
+        yield from view.batches(seed, epoch, budget, geom_only, group_lengths=group_lengths)
+
+
+def heldout_probes(data, seed):
+    if len(data.length) < 2:
+        raise ValueError("need distinct probe-fitting and evaluation rows")
+    fit, score_rows = np.array_split(np.random.default_rng(seed).permutation(len(data.length)), 2)
+    return HeldOutRows(data, fit), HeldOutRows(data, score_rows)
+
+
 def residue_baseline(pack, train, device, name):
     key = "3di" if name == "ss" else name
     counts = json.loads((pack / "manifest.json").read_text()).get(f"train_aa_{key}_counts")
+    if isinstance(train, HeldOutRows):
+        states = 20 if name == "ss" else CS219_STATES
+        counts = np.zeros((20, states), dtype=np.int64)
+        track = train.base.ss if name == "ss" else train.base.cs
+        for row in train.rows:
+            region = slice(train.base.off[row], train.base.off[row + 1])
+            counts += residue_histogram(train.base.aa[region], track[region], states)
     if counts is None:  # Older packs lack the cached training-only table.
         states, labels = (20, train.ss) if name == "ss" else (CS219_STATES, train.cs)
         counts = np.zeros((20, states), dtype=np.int64)
@@ -268,7 +306,14 @@ def main():
         raise ValueError("checkpoint belongs to a different cohort")
     model.requires_grad_(False)
     torch.manual_seed(a.seed)
-    train = Corpus(a.pack, "train", a.geometry)
+    matched = "losses" in ck["signature"]
+    if matched:
+        if a.split != "valid" or sha256(a.geometry / "manifest.json") != ck["signature"]["geo"]:
+            p.error("UniRef90 probes require the original held-out panel and matching geometry")
+        train, data = heldout_probes(Corpus(a.pack, "valid", a.geometry), a.seed)
+    else:
+        train = Corpus(a.pack, "train", a.geometry)
+        data = Corpus(a.pack, a.split, a.geometry)
     if train.context != model.preset.context:
         raise ValueError("checkpoint context differs from the evaluation pack")
     probe = Probe(
@@ -276,7 +321,6 @@ def main():
     ).to(a.device)
     version = ck["signature"].get("loss_version", 1)
     probe_fit(model, probe, train, a.probe_steps, a.seed, a.device, version)
-    data = Corpus(a.pack, a.split, a.geometry)
     baselines = {name: residue_baseline(a.pack, train, a.device, name) for name in probe.heads}
     panel = MaskedPanel(data, a.device, a.seed)
     calibration = None
@@ -285,6 +329,9 @@ def main():
     results = list(
         score(model, probe, data, panel, panel.score(model), a.device, baselines, calibration)
     )
+    if matched:
+        for record in results:
+            record["panel_row"] = int(data.rows[record["row"]])
     a.out.mkdir(parents=True, exist_ok=True)
     if calibration is not None:
         rows = list(calibration.rows())
@@ -325,6 +372,9 @@ def main():
         summary[f"macro_{key}_gain_over_aa_only"] = (
             summary[f"macro_{key}"] - summary[f"macro_{key}_aa_only"] if labeled else None
         )
+    if matched:
+        summary.update(losses=ck["signature"]["losses"], probe_fit_rows=len(train.rows),
+                       split="valid_score_half")
     if version in (8, PROFILE_VERSION) and ck["signature"]["arm"] == "joint":
         summary["native_profiles"] = profile_metrics(model, data, panel, a.device)
     if model.foldcomp_heads:

@@ -1,0 +1,227 @@
+"""Plan, calibrate, run one time slice or review one matched UniRef90 size."""
+import argparse
+import json
+import math
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+from fetch import sha256
+from protocol import LOSS_COUNTS, RUN_CONTEXT, model_batch, model_peak_lr
+from uniref90 import DATASET, REVISION, ROWS
+
+HERE = Path(__file__).resolve().parent
+VALID = 5000
+WINDOW = 46  # hours inside a 48-hour reservation
+# See README for the length sample, measurements and extrapolations.
+TOKENS = {512: 39.56e9, 768: 42.52e9, 1024: 43.42e9}
+JOINT = {"400m": 125376.68, "600m": 83633.31, "1b": 55949.59}
+
+
+def rates(size):
+    if size == "100m":
+        return {1: 398757, 5: 378000, 8: 372000}
+    speed = JOINT[size]
+    return {1: speed, 5: speed, 8: speed / 1.06}
+
+
+def estimate(tokens, speeds, factor=1.0):
+    raw = [tokens / (speeds[k] * factor * 3600) for k in LOSS_COUNTS]
+    # Ten percent for operational overhead and time lost within reservations.
+    planned = [h * 1.10 for h in raw]
+    return raw, [math.ceil(h / WINDOW) for h in planned], sum(planned) + 3 * (0.5 + 2)
+
+
+def read(path):
+    return json.loads(path.read_text())
+
+
+def verify_pack(pack, context):
+    m = read(pack / "manifest.json")
+    splits = m["splits"]
+    if (m["dataset"] != DATASET or m["revision"] != REVISION or m["max_length"] != context
+            or splits["valid"]["proteins"] != VALID or splits["train"]["proteins"] != ROWS - VALID
+            or read(pack / "geometry/manifest.json")["pack_sha256"] != sha256(pack / "manifest.json")):
+        raise ValueError("expected the complete pinned UniRef90 pack at this context")
+    return splits["train"]["tokens"]
+
+
+def measure(path, size, batch, k, pack):
+    """Use elapsed intervals after two stress batches and the first 100 steps."""
+    trial = read(path / "calibration.json")
+    expected = dict(model_size=size, max_length=RUN_CONTEXT[size], batch=batch, losses=k,
+                    pack=sha256(pack / "manifest.json"), geo=sha256(pack / "geometry/manifest.json"),
+                    device="cuda", gpus=1, tiny=False, compile=True, compile_mode="blocks",
+                    distance_mode="full", peak_lr=model_peak_lr(size))
+    if ("H100" not in trial["gpu"] or any(trial.get(f) != v for f, v in expected.items())
+            or not 0 < trial["peak_fraction"] <= 0.90):
+        raise ValueError(f"{path} needs matching H100 calibration and 10% memory headroom")
+    intervals = [json.loads(line) for line in (path / "steps.jsonl").read_text().splitlines()]
+    tokens = seconds = previous = 0
+    for row in intervals:
+        delta = row["tokens"] - previous
+        previous = row["tokens"]
+        if row["step"] > 100:
+            tokens += delta
+            seconds += delta / row["tokens_s"]
+    if (not intervals or intervals[-1]["step"] < 200 or tokens <= 0
+            or not math.isfinite(seconds) or seconds <= 0):
+        raise ValueError(f"{path} has too little usable calibration data")
+    return tokens / seconds
+
+
+def plan(args):
+    print("Size  ctx  real B    GPU-h 1 / 5 / 8    jobs 1/5/8    stage h   cumulative h   rates")
+    cumulative = 0
+    for size, ctx in RUN_CONTEXT.items():
+        pack = args.root / f"pack-{ctx}"
+        tokens, source, speeds = TOKENS[ctx], "H200 forecast", rates(size)
+        if (pack / "manifest.json").is_file():
+            tokens = verify_pack(pack, ctx)
+            batch = args.batch if size == args.size and args.batch else model_batch(size)
+            cal = args.root / size / f"cal-{batch}"
+            if all((cal / str(k) / "calibration.json").exists() for k in LOSS_COUNTS):
+                speeds = {k: measure(cal / str(k), size, batch, k, pack) for k in LOSS_COUNTS}
+                source = "H100 observed"
+            else:
+                source += ", exact pack"
+        raw, jobs, stage = estimate(tokens, speeds, args.speed_factor)
+        cumulative += stage
+        hours = " / ".join(f"{h:5.1f}" for h in raw)
+        chunks = "/".join(map(str, jobs))
+        print(f"{size:5} {ctx:4} {tokens / 1e9:7.2f}  {hours}   {chunks:>7}   "
+              f"{stage:8.1f}     {cumulative:8.1f}     {source}")
+    print("Stage includes 10% training margin plus 7.5 GPU-h for calibration and probes.")
+    print("Cumulative assumes every size in order. Queue, CPU prep and manual pauses are separate.")
+
+
+def review(run, pack, tokens):
+    reference = None
+    print("losses  proteins    tokens   panel MLM   probe contact P@L/5   probe 3Di   probe CS219")
+    for k in LOSS_COUNTS:
+        path = run / str(k)
+        curve = read(path / "validation_curve.json")
+        point = curve["points"][-1]
+        sig = curve["signature"]
+        if not (path / "final.pt").exists() or (point["tokens"], point["proteins"]) != (tokens, ROWS - VALID):
+            raise ValueError(f"incomplete training for {k} losses")
+        score = read(run / "eval" / str(k) / "summary.json")
+        if (score["losses"] != k or sig["losses"] != k or score["pack"] != sha256(pack / "manifest.json")
+                or score["pack"] != sig["pack"] or score["train_position"][1] != tokens
+                or score["train_position"][4] != ROWS - VALID or score["split"] != "valid_score_half"):
+            raise ValueError("wrong evaluation or training data")
+        common = (curve["mask_hash"], score["mask_hash"], score["training_stream"],
+                  score["probe_steps"], score["train_position"])
+        if reference is not None and common != reference:
+            raise ValueError("unmatched masks, probes or training stream")
+        reference = common
+        print(k, point["proteins"], point["tokens"], point["masked_nll"],
+              score["macro_contact_precision"], score["macro_3di"], score["macro_cs219"])
+    print("Pause here. Review curves, probe results and mybalance before selecting another size.")
+
+
+def commands(args):
+    """Prepare a single wave of jobs. A later wave requires a new invocation."""
+    size, root = args.size, args.root
+    batch = args.batch or model_batch(size)
+    context = RUN_CONTEXT[size]
+    pack, run = root / f"pack-{context}", root / size
+    cal = run / f"cal-{batch}"
+    if batch < context:
+        raise ValueError("batch must hold at least one full context")
+    if args.action == "pack":
+        if (pack / "geometry/manifest.json").is_file():
+            verify_pack(pack, context)
+            return
+        yield "cpu", pack, "48:00:00", ["uniref90.py", pack, "--context", context, "--valid", VALID]
+        return
+    tokens = verify_pack(pack, context)
+    if args.action == "review":
+        review(run, pack, tokens)
+        return
+    if args.action == "train":
+        for k in LOSS_COUNTS:
+            curve = run / str(k) / "validation_curve.json"
+            if curve.exists():
+                sig = read(curve)["signature"]
+                if (sig["losses"] != k or sig["batch"] != batch
+                        or sig["pack"] != sha256(pack / "manifest.json")):
+                    raise ValueError(f"{curve} already uses another configuration")
+        measured = {k: measure(cal / str(k), size, batch, k, pack) for k in LOSS_COUNTS}
+        raw, jobs, total = estimate(tokens, measured)
+        print("H100 real residues/s", {k: round(v) for k, v in measured.items()})
+        print("One pass hours", [round(h, 1) for h in raw], "jobs", jobs, "stage GPU-h", round(total, 1))
+    if args.action == "evaluate" and not all((run / str(k) / "final.pt").exists() for k in LOSS_COUNTS):
+        raise ValueError("finish all three arms of this size before evaluation")
+    for k in LOSS_COUNTS:
+        folder = run / str(k)
+        if args.action == "evaluate":
+            out = run / "eval" / str(k)
+            if not (out / "summary.json").exists():
+                yield k, out, "02:00:00", ["evaluate.py", pack, pack / "geometry", folder / "final.pt", out]
+            continue
+        sweep = args.action == "calibrate"
+        out = cal / str(k) if sweep else folder
+        marker = "calibration.json" if sweep else "final.pt"
+        if (out / marker).exists():
+            continue
+        if sweep and (out / "steps.jsonl").exists():
+            raise ValueError(f"move aside interrupted calibration {out} before retrying")
+        if not sweep and (out / "steps.jsonl").exists() and not (out / "latest.pt").exists():
+            raise ValueError(f"missing resumable state in {out}. Inspect before restarting")
+        options = (["--sweep", "--calibration", "--minutes", 20, "--log-every", 20] if sweep
+                   else ["--minutes", WINDOW * 60, "--save-every", 4000, "--log-every", 100])
+        yield k, out, "00:30:00" if sweep else "48:00:00", [
+            "train.py", pack, out, "--losses", k, "--model-size", size, "--padded-tokens", batch,
+            "--compile", *options,
+        ]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("plan", "pack", "calibrate", "train", "evaluate", "review"),
+                        default="plan", nargs="?")
+    parser.add_argument("--root", type=Path, default=Path("work/uniref90"))
+    parser.add_argument("--size", choices=RUN_CONTEXT, default="100m")
+    parser.add_argument("--batch", type=int, help="override this size's padded batch in calibration and training")
+    parser.add_argument("--speed-factor", type=float, default=1.0, help="plan only, throughput multiplier")
+    parser.add_argument("--account", help="CPU account for pack, AI account for compute")
+    parser.add_argument("--execute", action="store_true", help="actually submit this phase")
+    args = parser.parse_args()
+    args.root = args.root.resolve()
+    if args.batch is not None and args.batch <= 0:
+        parser.error("--batch must be positive")
+    if not math.isfinite(args.speed_factor) or args.speed_factor <= 0:
+        parser.error("--speed-factor must be positive")
+    if args.action == "plan":
+        return plan(args)
+    if not args.account and args.action != "review":
+        parser.error("supply --account")
+    try:
+        jobs = list(commands(args))
+    except FileNotFoundError as exc:
+        parser.error(f"missing {exc.filename}. Check the previous phase and --root")
+    except ValueError as exc:
+        parser.error(str(exc))
+    if not jobs and args.action != "review":
+        print("All requested outputs already exist. No submission.")
+    for k, out, wall, command in jobs:
+        gpu = k != "cpu"
+        log = args.root / "logs"
+        cmd = ["sbatch", "--parsable", "--account", args.account, "--partition", "ai" if gpu else "shared",
+               "--nodes=1", "--ntasks=1", "--cpus-per-task=8", "--mem=80G" if gpu else "--mem=16G",
+               "--time", wall, "--job-name", f"r90-{args.action}-{args.size}-{k}",
+               "--output", log / "%x-%j.log", *(["--gpus-per-node=1"] if gpu else []),
+               HERE / "uniref90.sbatch", out, sys.executable, "-u", HERE / command[0], *command[1:]]
+        cmd = list(map(str, cmd))
+        print(shlex.join(cmd), flush=True)
+        if args.execute:
+            log.mkdir(parents=True, exist_ok=True)
+            subprocess.run(cmd, check=True)
+    if jobs and not args.execute:
+        print("Dry run. Add --execute to submit this wave only.")
+
+
+if __name__ == "__main__":
+    main()

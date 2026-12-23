@@ -42,6 +42,7 @@ class Corpus:
         self.profiles = {}
         self.foldcomp_info = manifest.get("foldcomp", {})
         self.foldcomp_tracks = {}
+        self.native_angles = self.foldcomp_info.get("encoding") == "native-v1"
         if self.loss_version >= 4:
             self.cs = np.memmap(root / "cs219.bin", mode="r", dtype=np.uint8)
             if len(self.cs) != len(self.aa):
@@ -66,14 +67,29 @@ class Corpus:
         Validation disables grouping to reproduce its original fixed-mask panel.
         """
         rng = np.random.default_rng([seed, epoch])
+        # For the full release, random accesses across a terabyte of shared
+        # storage per minibatch would swamp the filesystem. Shuffle blocks
+        # and then length-bucket within each one. The order is deterministic
+        # across arms and can be reconstructed at any checkpoint.
+        block = 262_144 if getattr(self, "native_angles", False) else max(len(self.length), 1)
+        order = np.arange(0, len(self.length), block)
+        if len(order) > 1:
+            rng.shuffle(order)
+        for i, start in enumerate(order):
+            yield from self._block_batches(
+                rng, int(start), block, padded_tokens, geom_only, group_lengths, epoch == 0 and i == 0
+            )
+
+    def _block_batches(self, rng, start, block, padded_tokens, geom_only, group_lengths, first):
         cuts = context_buckets(self.context)
+        length = self.length[start : start + block]
         starts, pools, sizes = [], [], []
         low = 0
         for hi in cuts:
-            eligible = (self.length > low) & (self.length <= hi)
+            eligible = (length > low) & (length <= hi)
             if geom_only:
-                eligible &= self.ptr >= 0
-            pool = np.flatnonzero(eligible).astype(np.int32)
+                eligible &= self.ptr[start : start + block] >= 0
+            pool = np.flatnonzero(eligible).astype(np.int32) + start
             rng.shuffle(pool)
             size = max(1, padded_tokens // hi)
             # Reserve a random partial batch before sorting. Otherwise the tail,
@@ -96,7 +112,7 @@ class Corpus:
             b, j = bins[k], offsets[k]
             return pools[b][j : j + sizes[b]]
 
-        if epoch == 0 and self.ptr is not None and not geom_only:
+        if first and self.ptr is not None and not geom_only:
             for i, k in enumerate(order):
                 if (self.ptr[rows_at(k)] >= 0).any():
                     order[0], order[i] = order[i], order[0]
@@ -149,6 +165,23 @@ class Corpus:
         valid = pos < self.length[rows, None]
         idx = np.where(valid, self.off[rows, None] + pos, 0)
         targets = {}
+        if self.native_angles:
+            from uniref90 import CODES, read_angles
+
+            if not self.foldcomp_tracks:
+                self.foldcomp_tracks["codes"] = np.memmap(
+                    self.track_root / "codes.bin", dtype=CODES, mode="r", shape=(len(self.aa),)
+                )
+                self.foldcomp_tracks["scales"] = np.memmap(
+                    self.track_root / "scales.bin", dtype="<f4", mode="r", shape=(len(self.length), 2, 7)
+                )
+            codes = self.foldcomp_tracks["codes"][idx]
+            scale = self.foldcomp_tracks["scales"][rows]
+            for name in foldcomp_heads(names):
+                values = read_angles(codes, scale, name)
+                values[~valid] = np.nan
+                targets[name] = torch.from_numpy(values).to(device)
+            return targets
         for name in foldcomp_heads(names):
             if name not in self.foldcomp_info.get("groups", ()):
                 raise ValueError(f"pack lacks {name}. Prepare it with foldcomp_pack.py")

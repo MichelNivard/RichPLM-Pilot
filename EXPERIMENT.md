@@ -1,3 +1,5 @@
+> **Historical experiment.** This document describes the earlier screened cohorts. The [current UniRef90 protocol](README.md) compares one, five and eight losses.
+
 # A matched test of structural and evolutionary supervision
 
 **Question.** At the same amino-acid exposure, does adding observed 3Di states, CS219 and two Cα log-distance losses improve what a masked language model learns from a single sequence? The baseline is a conventional masked protein language model trained from scratch. Both encoders start with the same weights and train on the same ordered sequences, crops, AA masks and token-indexed learning-rate schedule. Both carry the same heads. Each active loss updates the shared encoder from the first optimizer step.
@@ -43,7 +45,7 @@ The default joint model uses **five equally weighted losses (v9)**. All five tar
 | CS219 target | — | Cross-entropy over 219 evolutionary profile states at every labeled residue in the crop |
 | Global log distance | — | Squared log-distance error on all confident Cα pairs with targets capped at 64 Å |
 | Long-range log distance | — | Squared log-distance error on confident pairs at sequence separation ≥24 with uncapped targets |
-| Encoder | [Selected size and context](README.md#choose-model-size-and-context), default 16 layers, width 768, 12 heads, FFN 3,072, 512 positions | Identical |
+| Encoder | [Selected size and context](LEGACY.md#choose-model-size-and-context), default 16 layers, width 768, 12 heads, FFN 3,072, 512 positions | Identical |
 | Default weighting | AA × 1 | 1/5 each for MLM, 3Di, CS219, global log distance and long-range log distance |
 
 Omit `--profiles` from both `cohort.py` commands for v9. Keep one protocol through calibration and production. Verified inputs with unchanged sources and settings can be reused. A frozen v10 production plan stays v10. Switching protocols requires fresh pack and run directories, new calibration measurements, a new production manifest and fresh checkpoints.
@@ -58,7 +60,7 @@ CS219 discretizes evolutionary profile columns. Its 219 logits come from a linea
 
 ### Optional full profile supervision (v10)
 
-For the seven-loss experiment, follow the [v10 preparation instructions](README.md#optional-v10-profile-supervision) and pass `--profiles PATH` to both `cohort.py` calls. The joint model adds independent forward KL losses on amino-acid and 3Di distributions to the five terms above. All seven terms have coefficient 1/7. The MLM baseline still uses only the masked amino-acid loss.
+For the seven-loss experiment, follow the [v10 preparation instructions](LEGACY.md#optional-v10-profile-supervision) and pass `--profiles PATH` to both `cohort.py` calls. The joint model adds independent forward KL losses on amino-acid and 3Di distributions to the five terms above. All seven terms have coefficient 1/7. The MLM baseline still uses only the masked amino-acid loss.
 
 For each aligned position the companion dataset encodes two 20-state distributions. The alignments are the released UniRef30 cluster alignments. A well-supported invariant column and a highly variable column both contribute. The representative can contribute to its own profile. The weights describe the frequency of observations among available homologues, with no interpretation as a conformational ensemble. For either alphabet, divide the 20 bytes by 255 to obtain the empirical distribution $P_i$. A separate linear map of the final hidden state and softmax gives $Q_i$. The objective for that alphabet is
 
@@ -134,7 +136,7 @@ Use `python check_scale.py "$cal" --padded-tokens 1024` for an optional CPU chec
 
 **Planning.** For a corpus with $T$ nonpadding residues and measured per-GPU throughput $r$, budget $T/(3600 \times 0.9 \times r)$ GPU-hours per arm plus segment startup costs. Divide aggregate throughput by GPU count before applying this formula. Use both local calibration measurements. The H200 MLM runs did not exercise the geometry head.
 
-**Calibration.** Draw up to 100,000 eligible proteins after external screening. Use the joint arm to screen up to seven padded batch sizes per GPU in eager and compiled modes. Two initial batches at the selected maximum length exercise the largest length bucket with and without initialized optimizer state. For throughput, discard the first ten steps and use total unpadded residues divided by total elapsed time over the remaining complete logging intervals. Require at least a minute of measurements and peak PyTorch reserved memory ≤90% on every rank. Record the largest completed, largest safe and fastest safe tested batch separately. The [deployment recipe](README.md) gives the trial schedule.
+**Calibration.** Draw up to 100,000 eligible proteins after external screening. Use the joint arm to screen up to seven padded batch sizes per GPU in eager and compiled modes. Two initial batches at the selected maximum length exercise the largest length bucket with and without initialized optimizer state. For throughput, discard the first ten steps and use total unpadded residues divided by total elapsed time over the remaining complete logging intervals. Require at least a minute of measurements and peak PyTorch reserved memory ≤90% on every rank. Record the largest completed, largest safe and fastest safe tested batch separately. The [deployment recipe](LEGACY.md) gives the trial schedule.
 
 **Decision rule.** For each GPU count, consider settings within 5% of peak safe joint throughput. Prefer 147,456 padded tokens per GPU with compiled blocks on H200 if that configuration qualifies. Otherwise prefer the smallest qualifying global batch. Confirm the selected setting on both primary arms. Rank confirmed pairs by the slower arm's residues per GPU-second. Among pairs reaching 95% of the best rate, prefer the smallest global batch, then shorter projected calendar time. A specified calendar deadline gives priority to the largest common cohort that fits, including assumed queue delays. Neither validation nor external scores influence the selection. Batch size changes the number of optimizer updates in a pass. The manifest records this number for each confirmed alternative.
 
@@ -142,7 +144,7 @@ Use `python check_scale.py "$cal" --padded-tokens 1024` for an optional CPU chec
 
 **Evidence for a larger allocation.** Compare validation masked-AA loss on identical held-out positions at matched cumulative training residues. Record initialization, 1%, 2%, and 5% increments through the final complete pass. Use the paired protein bootstrap for pointwise intervals on the difference. Present the final external transfer scores alongside these curves and the actual training GPU-hours from Slurm. Equivalent validation MLM loss alongside better external performance would support a transfer benefit even without a sequence-prediction gain. This pilot compares objectives at one model size and training seed.
 
-**External validation.** The functional endpoints are the paired within-assay correlations on the prespecified full-context ProteinGym panel and EC-label retrieval on CLEAN New-392. Report the full-context activity subset separately. DeepLoc HPA measures localization using a fixed linear probe, and TAPE supplies a remote-fold positive control. See the [deployment recipe](README.md) for assay-panel counts, exclusions, windowed analyses, the sequence-similarity baseline, and comparison commands.
+**External validation.** The functional endpoints are the paired within-assay correlations on the prespecified full-context ProteinGym panel and EC-label retrieval on CLEAN New-392. Report the full-context activity subset separately. DeepLoc HPA measures localization using a fixed linear probe, and TAPE supplies a remote-fold positive control. See the [deployment recipe](LEGACY.md) for assay-panel counts, exclusions, windowed analyses, the sequence-similarity baseline, and comparison commands.
 
 
 ## Reading the result

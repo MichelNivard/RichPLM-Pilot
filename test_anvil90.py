@@ -1,0 +1,98 @@
+"""Offline scheduler tests. Never call a live Slurm controller."""
+import io
+import json
+from contextlib import redirect_stdout
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import anvil90 as a
+
+
+class AnvilTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.submit = self.enterContext(patch.object(a.subprocess, "run"))
+        self.enterContext(redirect_stdout(io.StringIO()))
+        self.enterContext(patch.object(sys, "stderr", io.StringIO()))
+
+    def invoke(self, *args):
+        with patch.object(sys, "argv", ["anvil90.py", *args, "--root", str(self.root), "--account", "test"]):
+            a.main()
+
+    def pack(self, context):
+        folder = self.root / f"pack-{context}"
+        (folder / "geometry").mkdir(parents=True)
+        m = dict(dataset=a.DATASET, revision=a.REVISION, max_length=context,
+                 splits=dict(train=dict(proteins=a.ROWS - a.VALID, tokens=43_000_000_000),
+                             valid=dict(proteins=a.VALID)))
+        (folder / "manifest.json").write_text(json.dumps(m))
+        geo = dict(pack_sha256=a.sha256(folder / "manifest.json"))
+        (folder / "geometry" / "manifest.json").write_text(json.dumps(geo))
+        return folder
+
+    def calibrations(self, size, pack, fraction=0.8):
+        batch = a.model_batch(size)
+        for k in a.LOSS_COUNTS:
+            path = self.root / size / f"cal-{batch}" / str(k)
+            path.mkdir(parents=True, exist_ok=True)
+            data = dict(gpu="NVIDIA H100 80GB HBM3", model_size=size, batch=batch, losses=k,
+                        peak_fraction=fraction, max_length=a.RUN_CONTEXT[size], compile=True,
+                        compile_mode="blocks", device="cuda", gpus=1, tiny=False, distance_mode="full",
+                        peak_lr=a.model_peak_lr(size), pack=a.sha256(pack / "manifest.json"),
+                        geo=a.sha256(pack / "geometry/manifest.json"))
+            (path / "calibration.json").write_text(json.dumps(data))
+            (path / "steps.jsonl").write_text("".join(
+                json.dumps(dict(step=i, tokens=i * batch, tokens_s=100000)) + "\n"
+                for i in range(20, 201, 20)))
+
+    def test_default_and_cpu(self):
+        self.invoke()
+        self.invoke("pack", "--size", "400m")
+        self.submit.assert_not_called()
+        self.invoke("pack", "--size", "400m", "--execute")
+        cmd = self.submit.call_args.args[0]
+        self.assertIn("shared", cmd)
+        self.assertIn("768", cmd)
+        self.assertNotIn("--gpus-per-node=1", cmd)
+
+    def test_exactly_one_size_and_one_window(self):
+        pack = self.pack(1024)
+        self.invoke("calibrate", "--size", "1b", "--execute")
+        self.assertEqual(self.submit.call_count, 3)
+        self.assertTrue(all("--sweep" in x.args[0] for x in self.submit.call_args_list))
+        self.submit.reset_mock()
+        self.calibrations("1b", pack, fraction=0.93)
+        with self.assertRaises(SystemExit):
+            self.invoke("train", "--size", "1b", "--execute")
+        self.submit.assert_not_called()
+        self.calibrations("1b", pack)
+        self.invoke("train", "--size", "1b", "--execute")
+        self.assertEqual(self.submit.call_count, 3)
+        for call, count in zip(self.submit.call_args_list, a.LOSS_COUNTS):
+            cmd = call.args[0]
+            self.assertEqual(cmd[cmd.index("--losses")+1], str(count))
+            self.assertEqual(cmd[cmd.index("--minutes")+1], "2760")
+            self.assertIn("48:00:00", cmd)
+            self.assertIn("--gpus-per-node=1", cmd)
+            self.assertIn("ai", cmd)
+            self.assertNotIn("600m", cmd)
+        self.submit.reset_mock()
+        folder = self.root / "1b" / "1"
+        folder.mkdir(parents=True)
+        (folder / "final.pt").touch()
+        self.invoke("train", "--size", "1b", "--execute")
+        self.assertEqual(self.submit.call_count, 2)
+        with self.assertRaises(SystemExit):
+            self.invoke("evaluate", "--size", "1b", "--execute")
+
+    def test_budget_and_context(self):
+        self.assertEqual(list(a.RUN_CONTEXT.values()), [512, 768, 1024, 1024])
+        total = 0
+        for size, waves in zip(a.RUN_CONTEXT, (1, 3, 4, 6)):
+            _, jobs, hours = a.estimate(a.TOKENS[a.RUN_CONTEXT[size]], a.rates(size))
+            self.assertEqual(jobs, [waves] * 3)
+            total += hours
+        self.assertAlmostEqual(total, 1652.9, delta=0.1)

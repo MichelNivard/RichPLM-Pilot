@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
-# Usage: bash submit.sh calibrate|train|follow|extend|valid|test|external ACCOUNT PACK GEOMETRY RUNS
+# Default to a non-submitting plan for the three UniRef90 runs.
 set -euo pipefail
-if [[ $# != 5 ]]; then echo "Usage: bash submit.sh calibrate|train|follow|extend|valid|test|external ACCOUNT PACK GEOMETRY RUNS" >&2; exit 2; fi
+if [[ "${1:-}" != legacy ]]; then
+    exec python "$(dirname -- "$0")/anvil90.py" "$@"
+fi
+shift
+# Usage: bash submit.sh legacy calibrate|train|follow|extend|valid|test|external ACCOUNT PACK GEOMETRY RUNS
+set -euo pipefail
+if [[ $# != 5 ]]; then echo "Usage: bash submit.sh legacy calibrate|train|follow|extend|valid|test|external ACCOUNT PACK GEOMETRY RUNS" >&2; exit 2; fi
 MODE="$1"
 account="$2"
 partition="${ANVIL_PARTITION:-ai}"
@@ -29,7 +35,7 @@ if [[ $MODE == follow ]]; then
         case "$action" in
             done) echo "Conditional training finished"; exit 0 ;;
             waiting) ;;
-            distance|tokens) bash "$KIT/submit.sh" extend "$account" "$PACK" "$GEO" "$RUNS" ;;
+            distance|tokens) bash "$KIT/submit.sh" legacy extend "$account" "$PACK" "$GEO" "$RUNS" ;;
             *) exit 2 ;;
         esac
         sleep 300

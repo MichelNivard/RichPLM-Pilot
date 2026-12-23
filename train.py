@@ -24,7 +24,10 @@ from protocol import (
     GEOMETRY,
     H200_PADDED_TOKENS,
     LENGTH_GROUP,
+    LOSS_COUNTS,
+    LOSS_VERSION,
     MODEL_SPECS,
+    loss_recipe,
     OPTIONAL,
     PRIMARY,
     PROFILE_VERSION,
@@ -49,7 +52,7 @@ def stress_rows(data, batch):
     """Fill the longest bucket with real geometry, repeating only during warmup."""
     import numpy as np
 
-    context = data.context
+    context = getattr(data, "context", 512)
     if batch < context:
         raise ValueError("stress batch must fit at least one full context")
     candidates = np.flatnonzero((data.length == context) & (data.ptr >= 0))
@@ -96,7 +99,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pack", type=Path)
     parser.add_argument("run", type=Path)
-    parser.add_argument("--arm", choices=PRIMARY + OPTIONAL + ("3di",), required=True)
+    experiment = parser.add_mutually_exclusive_group(required=True)
+    experiment.add_argument("--losses", choices=LOSS_COUNTS, type=int,
+                            help="matched UniRef90 recipe, one pass over the training split")
+    experiment.add_argument("--arm", choices=PRIMARY + OPTIONAL + ("3di",),
+                            help="custom or historical experiment with explicit --tokens")
     parser.add_argument("--geometry", type=Path)
     parser.add_argument(
         "--foldcomp-heads", nargs="+", choices=tuple(FOLDCOMP_WIDTHS), default=(),
@@ -105,8 +112,7 @@ def main():
     parser.add_argument(
         "--tokens",
         type=int,
-        required=True,
-        help="common total non-padding residue presentations",
+        help="non-padding residues (automatic for --losses)",
     )
     parser.add_argument("--padded-tokens", type=int, help="global padded tokens per step (production follows calibration)")
     parser.add_argument(
@@ -145,12 +151,26 @@ def main():
         help="disposable calibration, including maximum-context memory stress",
     )
     args = parser.parse_args()
+    args.mlm_weight = None
+    if args.losses is not None:
+        if args.foldcomp_heads or args.distance_mode == "sampled" or args.geometry:
+            parser.error("--losses uses the pack geometry, fixed heads and full distances")
+        args.arm, args.foldcomp_heads, args.mlm_weight = loss_recipe(args.losses)
+    elif args.tokens is None:
+        parser.error("--arm requires --tokens")
     try:
         angles = foldcomp_heads(args.foldcomp_heads)
     except ValueError as exc:
         parser.error(str(exc))
     manifest = json.loads((args.pack / "manifest.json").read_text())
     selection = manifest.get("selection", {})
+    if args.losses is not None:
+        if selection.get("kind") != "uniref90":
+            parser.error("--losses requires a pack from uniref90.py")
+        target = manifest["splits"]["train"]["tokens"]
+        if args.tokens is not None and args.tokens != target:
+            parser.error("--losses uses the exact training split token count")
+        args.tokens = target
     settings = check_model_settings(manifest)
     context = settings["max_length"]
     size = args.model_size or settings["model_size"]
@@ -191,6 +211,16 @@ def main():
         Preset(32, 2, 4, 128, 8, context) if args.tiny else Preset.for_size(size, context)
     )
     data = Corpus(args.pack, "train", args.geometry)
+    if args.losses is not None:
+        if data.loss_version != LOSS_VERSION:
+            parser.error("unexpected objective version in UniRef90 pack")
+        if (len(data.length) != manifest["splits"]["train"]["proteins"]
+                or int(data.off[-1]) != args.tokens):
+            parser.error("pack and single-pass totals disagree")
+        if args.padded_tokens is None:
+            args.padded_tokens = model_batch(size)
+        if args.compile is None:
+            args.compile = "H100" in gpu.upper() or is_h200(gpu)
     if args.arm in OPTIONAL and (data.loss_version < 5 or args.calibration):
         parser.error("optional arms require a UniRef30 pack with loss version 5 or later")
     profiles = data.loss_version == PROFILE_VERSION
@@ -256,6 +286,8 @@ def main():
         pack=sha256(args.pack / "manifest.json"),
         geo=sha256(args.geometry / "manifest.json") if args.geometry else None,
     )
+    if args.losses is not None:
+        signature.update(losses=args.losses, mlm_weight=args.mlm_weight)
     if size != DEFAULT_MODEL_SIZE:
         signature["peak_lr"] = peak_lr
     if angles:
@@ -313,6 +345,18 @@ def main():
     elif args.arm in GEOMETRY:
         signature["distance_mode"] = distance_mode
 
+    if args.losses and rank == 0 and not args.sweep:
+        # A hard stop can leave the log ahead of the last atomic checkpoint.
+        log = args.run / "steps.jsonl"
+        if log.exists():
+            tmp = log.with_suffix(".part")
+            with log.open() as old, tmp.open("w") as clean:
+                for line in old:
+                    if not line.endswith("\n") or json.loads(line)["step"] > step:
+                        break
+                    clean.write(line)
+            tmp.replace(log)
+
     def save():
         ranks = checkpoint_rng(device, world) if world > 1 else None
         if rank:
@@ -335,6 +379,8 @@ def main():
             latest,
         )
         if tokens >= args.tokens:
+            if args.losses and (tokens != args.tokens or proteins != len(data.length) or epoch != 0):
+                raise ValueError("final checkpoint did not complete exactly one pass")
             atomic_save(base, args.run / "final.pt")
 
     curve = None
@@ -403,6 +449,7 @@ def main():
                         args.pairs,
                         distance_mode,
                         loss_version=signature["loss_version"],
+                        mlm_weight=args.mlm_weight,
                     )
                 )
             if step == 0 and args.arm in GEOMETRY and parts["eligible_pairs"].item() == 0:
@@ -450,6 +497,7 @@ def main():
                 end_chunk = bool(flag.item())
             if not args.sweep and (
                 step % args.save_every == 0 or end_chunk or tokens >= args.tokens
+                or (args.losses and step == 100)
             ):
                 save()
             if end_chunk or tokens >= args.tokens:
@@ -468,12 +516,15 @@ def main():
                         tokens=tokens - initial_tokens,
                         batch=args.padded_tokens,
                         loss_version=signature["loss_version"],
+                        mlm_weight=args.mlm_weight,
                         distance_mode=distance_mode,
                         pack=signature["pack"],
                         geo=signature["geo"],
                         cohort_source=selection.get("source"),
                         elapsed_seconds=time.monotonic() - started,
                     )
+                    if args.losses is not None:
+                        report.update(losses=args.losses, mlm_weight=args.mlm_weight)
                     if angles:
                         report["foldcomp_heads"] = list(angles)
                     if args.sweep:
@@ -486,6 +537,8 @@ def main():
                 if world > 1:
                     dist.destroy_process_group()
                 return
+        if args.losses and not args.sweep:
+            raise RuntimeError("exhausted the training split before the declared token count")
         epoch, cursor = epoch + 1, 0
 
 
