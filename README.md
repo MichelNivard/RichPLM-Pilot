@@ -83,35 +83,38 @@ Use a fresh `ROOT` for a new experiment. For a first check without Slurm, run `O
 
 ### Set up Hugging Face uploads
 
-Configure these settings on the remote server before the first training submission. After setup, the usual `train` and `evaluate` commands each queue a separate CPU job to save completed models or results. The example uses **one public model repository** for the whole experiment. Anyone can download its contents. Use a fresh repository name for each independent experiment.
+**If you run the jobs, publish the models under your own Hugging Face account.** Use one public model repository for all sizes and loss settings in this experiment. You can use the public training dataset without access to the owner's account. Once you finish setup, each `train` and `evaluate` submission queues a separate CPU job to upload completed models or results.
 
 **On your laptop**
 
-1. [Sign up for Hugging Face](https://huggingface.co/join) and confirm your email, or sign into your existing account.
-2. Open [New Model](https://huggingface.co/new), choose your account as the owner, enter `RichPLM-Anvil-UniRef90`, select **Public**, then create the model. If the destination already exists for this experiment, reuse it. Keep the `owner/name` for the next step.
-3. For a shared cluster, create a [fine-grained token](https://huggingface.co/settings/tokens) named `richplm-anvil`. Give it read and content write permissions on just this model repository. Each operator should use their own account with write access. Keep the token in a password manager.
+1. [Sign up for Hugging Face](https://huggingface.co/join) and confirm your email, or sign in to your own account.
+2. Open [New Model](https://huggingface.co/new). Select **your personal username** as the owner, enter `RichPLM-Anvil-UniRef90`, choose **Public** and create the model. Anyone can download the files you publish. Reuse this repository when resuming the same experiment.
+3. Create a [fine-grained token](https://huggingface.co/settings/tokens) on your account named `richplm-anvil`. Give it read and content write permissions only for the repository you just created. Keep the token private.
 
 **On Anvil or another SSH server**
 
-Connect by SSH and open the RichPLM-Pilot checkout with the same virtual environment used for jobs. For example, on Anvil use the following commands. Replace the example owner if publishing elsewhere.
+Connect by SSH and activate the environment used for jobs. At the login prompt, choose **Paste an access token** and paste your token into the hidden prompt. Alternatively, choose browser login and approve the displayed code on your laptop using your own account. The commands below use the signed-in Hugging Face username to set the upload destination.
 
 ```bash
 cd "$PROJECT/RichPLM-Pilot"
 source .venv/bin/activate
 python -m pip install -r requirements-hub.txt
-export RICHPLM_HF_REPO="MichelNivard/RichPLM-Anvil-UniRef90"
 export RICHPLM_HF_VISIBILITY=public
 export HF_HOME="$HOME/.cache/richplm-anvil"
-unset HF_TOKEN HF_TOKEN_PATH HUGGING_FACE_HUB_TOKEN
+unset HF_TOKEN HF_TOKEN_PATH HUGGING_FACE_HUB_TOKEN RICHPLM_HF_REPO
 install -d -m 700 "$HF_HOME"
 (umask 077 && hf auth login --no-add-to-git-credential)
-hf auth whoami
+```
+
+After login succeeds, run this check before submitting training jobs.
+
+```bash
+HF_USER=$(python -c 'from huggingface_hub import whoami; print(whoami()["name"])')
+export RICHPLM_HF_REPO="${HF_USER:?Check your Hugging Face login}/RichPLM-Anvil-UniRef90"
 python hf_upload.py --check
 ```
 
-At the login prompt select **Paste an access token** and paste the token only into the hidden prompt. For browser login instead, choose the browser option and approve the URL and short code on your laptop. Browser login can have broader permissions. With an account authorized to create repositories, you can also replace the New Model step by running `hf repos create "$RICHPLM_HF_REPO" --type model --public` after login and before `--check`. A token limited to an existing repository cannot create a new one.
-
-`--check` confirms the exact model repository, expected visibility and write access without publishing. For a private experiment, select **Private** when creating the model and set `RICHPLM_HF_VISIBILITY=private`. The uploader never changes visibility. If you see a 401 or 403, check `hf auth whoami`, repository permissions and the token scope before resubmitting.
+Confirm the printed URL points to **your own public model repository**. The check verifies write access and visibility without uploading anything. If it fails, run `hf auth whoami` and check the account, repository name and token permissions. For a separate experiment, choose a fresh repository name and update the name in the export above.
 
 For a first deployment, check the cached login and network access from a short CPU allocation as well. This requests CPU time and uploads nothing.
 
@@ -120,7 +123,7 @@ srun --account "$CPU_ACCOUNT" --partition shared --nodes=1 --ntasks=1 --cpus-per
   --time=00:05:00 python hf_upload.py --check
 ```
 
-**After reconnecting**, activate the same environment and restore the exports for `HF_HOME`, `RICHPLM_HF_REPO`, `RICHPLM_HF_VISIBILITY`, `CPU_ACCOUNT`, `AI_ACCOUNT`, `ROOT`, `ARCHIVE` and `SIZE`. Keep `HF_TOKEN` and `HF_TOKEN_PATH` unset. The [Hub CLI](https://huggingface.co/docs/huggingface_hub/guides/cli#hf-auth-login) keeps the login under [`HF_HOME`](https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables) in your private home directory. Anvil workers must be able to read it. Keep credentials out of Git, shared project folders, Slurm scripts, command arguments and logs. To disable publication for new submissions, run `unset RICHPLM_HF_REPO`. When all transfers finish, you can run `hf auth logout` with the same `HF_HOME` and revoke the dedicated token.
+**After reconnecting**, activate the same environment and restore the exports for `HF_HOME`, `RICHPLM_HF_VISIBILITY`, `CPU_ACCOUNT`, `AI_ACCOUNT`, `ROOT`, `ARCHIVE` and `SIZE`. Keep `HF_TOKEN`, `HF_TOKEN_PATH` and `HUGGING_FACE_HUB_TOKEN` unset. Rerun the three lines above starting with `HF_USER=` to set and verify the destination. The [Hub CLI](https://huggingface.co/docs/huggingface_hub/guides/cli#hf-auth-login) keeps the login under [`HF_HOME`](https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables) in your private home directory. Anvil workers must be able to read it. Keep credentials out of Git, shared project folders, Slurm scripts, command arguments and logs. To disable publication for new submissions, run `unset RICHPLM_HF_REPO`. When all transfers finish, you can run `hf auth logout` with the same `HF_HOME` and revoke the dedicated token.
 
 **Check the submission preview.** With `RICHPLM_HF_REPO` and `CPU_ACCOUNT` exported, the training preview shows the H100 jobs and one `r90-upload` job on `shared`. The CPU job waits for all the submitted jobs in that wave to end, including any that fail. It uploads only completed arms. A clean 46-hour pause with no finished models produces no Hub commit. Calibration and packing never upload. Each transfer requests four CPU cores for up to two hours. It adds no GPU-hours and has its own queue wait. The size-by-size review pause still applies.
 
@@ -207,6 +210,8 @@ Review checks exposure, masks, training settings and probe steps. Compare the fi
 
 After a wave, inspect `$ROOT/logs/r90-upload-*.log` and `$ROOT/$SIZE/hub/receipt.json`. A successful transfer records the Hub revision and file hashes after comparing the remote files to the local copies. Check for the expected size and loss folders on the Hub. A prior receipt can cover only a subset of the models. Check all three folders again after evaluation.
 
+**Share the verified public link with Michel** after each size. Copy the final URL containing `/tree/` from the evaluation upload log. It identifies the exact revision and model size. Keep your token and login details private.
+
 If a transfer failed or you enabled uploads after training, submit just the CPU job. Use `--root "$ARCHIVE"` in place of `--root "$ROOT"` when the archived copy contains all the files.
 
 ```bash
@@ -225,10 +230,11 @@ An identical retry leaves existing files unchanged. A different file at the same
 
 ## Download a model
 
-From the RichPLM-Pilot checkout, set `RICHPLM_HF_REPO` as above and replace `REVISION_FROM_RECEIPT` with the commit ID from a verified upload or the corresponding trusted Hub commit. Downloading a public model requires no login. Choose an available model folder and a revision that contains it.
+Anyone with the public link can download the models without signing in. From the RichPLM-Pilot checkout, replace `OWNER/MODEL` and `REVISION` with the corresponding parts of the shared link `https://huggingface.co/OWNER/MODEL/tree/REVISION/SIZE`. Choose a model folder available at that revision. The example loads the 100M model with eight losses.
 
 ```bash
-export HF_REVISION=REVISION_FROM_RECEIPT
+export RICHPLM_HF_REPO="OWNER/MODEL"
+export HF_REVISION="REVISION"
 python - <<'PY'
 import hashlib, json, os
 from pathlib import Path
