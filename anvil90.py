@@ -2,6 +2,8 @@
 import argparse
 import json
 import math
+import os
+import re
 from pathlib import Path
 import shlex
 import subprocess
@@ -178,15 +180,52 @@ def commands(args):
         ]
 
 
+def submit(cmd, log, execute):
+    cmd = list(map(str, cmd))
+    print(shlex.join(cmd), flush=True)
+    if not execute:
+        return None
+    log.mkdir(parents=True, exist_ok=True)
+    # Use a login on shared home. Keep token strings out of Slurm's environment.
+    env = {k: v for k, v in os.environ.items() if k not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")}
+    job = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, text=True, env=env)
+    print(job.stdout.strip(), flush=True)
+    return job.stdout.strip().split(";")[0]
+
+
+def upload_job(args, repo, visibility, account, log, dependencies):
+    """One CPU writer per wave, even if an individual sibling job failed."""
+    cmd = ["sbatch", "--parsable", "--account", account, "--partition", "shared",
+           "--nodes=1", "--ntasks=1", "--cpus-per-task=4", "--mem=8G",
+           "--time=02:00:00", "--job-name", f"r90-upload-{args.size}",
+           "--output", log / "%x-%j.log"]
+    if dependencies:
+        if not all(n.isdigit() for n in dependencies):
+            raise RuntimeError("Missing Slurm job ID. Use the independent upload command after training.")
+        cmd.append("--dependency=afterany:" + ":".join(dependencies))
+    elif not args.execute and args.action != "upload":
+        cmd.append("--dependency=afterany:WAVE_JOB_IDS")
+    cmd.extend([HERE / "uniref90.sbatch", args.root / args.size / "hub", sys.executable, "-u",
+                HERE / "hf_upload.py", "--root", args.root, "--size", args.size,
+                "--repo", repo, "--visibility", visibility, "--execute"])
+    submit(cmd, log, args.execute)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("plan", "pack", "calibrate", "train", "evaluate", "review"),
+    parser.add_argument("action", choices=("plan", "pack", "calibrate", "train", "evaluate", "review", "upload"),
                         default="plan", nargs="?")
     parser.add_argument("--root", type=Path, default=Path("work/uniref90"))
     parser.add_argument("--size", choices=RUN_CONTEXT, default="100m")
     parser.add_argument("--batch", type=int, help="override this size's padded batch in calibration and training")
     parser.add_argument("--speed-factor", type=float, default=1.0, help="plan only, throughput multiplier")
     parser.add_argument("--account", help="CPU account for pack, AI account for compute")
+    parser.add_argument("--hf-repo", default=os.environ.get("RICHPLM_HF_REPO"),
+                        help="existing Hugging Face model repo (owner/name) for automatic uploads")
+    parser.add_argument("--hf-visibility", choices=("public", "private"),
+                        default=os.environ.get("RICHPLM_HF_VISIBILITY", "public"))
+    parser.add_argument("--cpu-account", default=os.environ.get("CPU_ACCOUNT"),
+                        help="shared partition account for the dependent upload job")
     parser.add_argument("--execute", action="store_true", help="actually submit this phase")
     args = parser.parse_args()
     args.root = args.root.resolve()
@@ -198,6 +237,22 @@ def main():
         return plan(args)
     if not args.account and args.action != "review":
         parser.error("supply --account")
+    log = args.root / "logs"
+    auto = args.action in ("train", "evaluate") and bool(args.hf_repo)
+    if auto or args.action == "upload":
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*/[a-zA-Z0-9][a-zA-Z0-9_.-]*", args.hf_repo or ""):
+            parser.error("set RICHPLM_HF_REPO to the existing owner/model-name")
+        if args.hf_visibility not in ("public", "private"):
+            parser.error("RICHPLM_HF_VISIBILITY must be public or private")
+        if auto and not args.cpu_account:
+            parser.error("export CPU_ACCOUNT or pass --cpu-account for Hub uploads")
+    if args.action == "upload":
+        if not (args.root / args.size).is_dir():
+            parser.error("missing run directory, check --root and --size")
+        upload_job(args, args.hf_repo, args.hf_visibility, args.account, log, [])
+        if not args.execute:
+            print("Dry run. Add --execute to submit the CPU upload.")
+        return
     try:
         jobs = list(commands(args))
     except FileNotFoundError as exc:
@@ -206,19 +261,21 @@ def main():
         parser.error(str(exc))
     if not jobs and args.action != "review":
         print("All requested outputs already exist. No submission.")
+    if jobs and args.action in ("train", "evaluate") and not auto:
+        print("Local output only. Set RICHPLM_HF_REPO to enable Hub uploads.")
+    dependencies = []
     for k, out, wall, command in jobs:
         gpu = k != "cpu"
-        log = args.root / "logs"
         cmd = ["sbatch", "--parsable", "--account", args.account, "--partition", "ai" if gpu else "shared",
                "--nodes=1", "--ntasks=1", "--cpus-per-task=8", "--mem=80G" if gpu else "--mem=16G",
                "--time", wall, "--job-name", f"r90-{args.action}-{args.size}-{k}",
                "--output", log / "%x-%j.log", *(["--gpus-per-node=1"] if gpu else []),
                HERE / "uniref90.sbatch", out, sys.executable, "-u", HERE / command[0], *command[1:]]
-        cmd = list(map(str, cmd))
-        print(shlex.join(cmd), flush=True)
-        if args.execute:
-            log.mkdir(parents=True, exist_ok=True)
-            subprocess.run(cmd, check=True)
+        job_id = submit(cmd, log, args.execute)
+        if auto and args.execute:
+            dependencies.append(job_id)
+    if jobs and auto:
+        upload_job(args, args.hf_repo, args.hf_visibility, args.cpu_account, log, dependencies)
     if jobs and not args.execute:
         print("Dry run. Add --execute to submit this wave only.")
 

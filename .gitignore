@@ -5,3 +5,7 @@ work/
 runs/
 *.pt
 slurm-*.out
+.env
+.env.*
+.cache/
+.huggingface/

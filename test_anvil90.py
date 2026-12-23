@@ -1,8 +1,10 @@
 """Offline scheduler tests. Never call a live Slurm controller."""
 import io
 import json
+import os
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 import sys
 import tempfile
 import unittest
@@ -13,6 +15,7 @@ import anvil90 as a
 
 class AnvilTest(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"RICHPLM_HF_REPO": "", "CPU_ACCOUNT": ""}))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.submit = self.enterContext(patch.object(a.subprocess, "run"))
         self.enterContext(redirect_stdout(io.StringIO()))
@@ -87,6 +90,38 @@ class AnvilTest(unittest.TestCase):
         self.assertEqual(self.submit.call_count, 2)
         with self.assertRaises(SystemExit):
             self.invoke("evaluate", "--size", "1b", "--execute")
+
+    def test_upload_follows_wave_on_cpu(self):
+        pack = self.pack(512)
+        self.calibrations("100m", pack)
+        self.submit.side_effect = [SimpleNamespace(stdout=f"{n};anvil\n") for n in range(100, 110)]
+        with patch.dict(os.environ, {"RICHPLM_HF_REPO": "me/anvil", "HF_TOKEN": "fixture"}):
+            with self.assertRaises(SystemExit):
+                self.invoke("train", "--execute")
+            self.submit.assert_not_called()
+            self.invoke("train", "--cpu-account", "cpus")
+            self.submit.assert_not_called()
+            self.invoke("train", "--cpu-account", "cpus", "--execute")
+            self.assertEqual(self.submit.call_count, 4)
+            last = self.submit.call_args.args[0]
+            self.assertIn("--dependency=afterany:100:101:102", last)
+            self.assertIn("shared", last)
+            self.assertIn("cpus", last)
+            self.assertIn("me/anvil", last)
+            self.assertIn("public", last)
+            self.assertNotIn("--gpus-per-node=1", last)
+            self.assertTrue(all("HF_TOKEN" not in item.kwargs["env"] for item in self.submit.call_args_list))
+            for k in a.LOSS_COUNTS:
+                path = self.root / "100m" / str(k)
+                path.mkdir(parents=True)
+                (path / "final.pt").touch()
+            self.invoke("evaluate", "--cpu-account", "cpus", "--execute")
+            self.assertIn("--dependency=afterany:104:105:106", self.submit.call_args.args[0])
+            self.invoke("upload", "--hf-visibility", "private", "--execute")
+            retry = self.submit.call_args.args[0]
+            self.assertIn("private", retry)
+            self.assertNotIn("--gpus-per-node=1", retry)
+            self.assertFalse(any(flag.startswith("--dependency") for flag in retry))
 
     def test_budget_and_context(self):
         self.assertEqual(list(a.RUN_CONTEXT.values()), [512, 768, 1024, 1024])

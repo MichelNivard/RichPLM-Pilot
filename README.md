@@ -9,7 +9,7 @@ bash submit.sh plan
 bash submit.sh plan --speed-factor 0.8
 ```
 
-[Run the experiment](#run-the-experiment) · [Restart a job](#restart-a-job) · [Evaluate and pause](#evaluate-and-pause) · [Measurement details](#where-the-numbers-come-from)
+[Run the experiment](#run-the-experiment) · [Hugging Face setup](#set-up-hugging-face-uploads) · [Retry an upload](#verify-or-retry-an-upload) · [Restart a job](#restart-a-job) · [Evaluate and pause](#evaluate-and-pause) · [Measurement details](#where-the-numbers-come-from)
 
 ## One pass of UniRef90
 
@@ -81,6 +81,51 @@ git rev-parse HEAD > "$ARCHIVE/code-commit.txt"
 
 Use a fresh `ROOT` for a new experiment. For a first check without Slurm, run `OMP_NUM_THREADS=1 python -m unittest test_recipes test_uniref90 test_anvil90` on a CPU worker. Keep the checkout, Python environment, pack path and batch unchanged across restarts. Store active files on scratch and copy checkpoints to durable storage after each wave. [Purdue documents a 30-day scratch purge](https://docs.rcac.purdue.edu/userguides/anvil/using_ai_agents/). Keep a durable copy of any pack you need after a long pause, or rebuild it from the pinned input and check the manifest hash.
 
+### Set up Hugging Face uploads
+
+Configure these settings on the remote server before the first training submission. After setup, the usual `train` and `evaluate` commands each queue a separate CPU job to save completed models or results. The example uses **one public model repository** for the whole experiment. Anyone can download its contents. Use a fresh repository name for each independent experiment.
+
+**On your laptop**
+
+1. [Sign up for Hugging Face](https://huggingface.co/join) and confirm your email, or sign into your existing account.
+2. Open [New Model](https://huggingface.co/new), choose your account as the owner, enter `RichPLM-Anvil-UniRef90`, select **Public**, then create the model. If the destination already exists for this experiment, reuse it. Keep the `owner/name` for the next step.
+3. For a shared cluster, create a [fine-grained token](https://huggingface.co/settings/tokens) named `richplm-anvil`. Give it read and content write permissions on just this model repository. Each operator should use their own account with write access. Keep the token in a password manager.
+
+**On Anvil or another SSH server**
+
+Connect by SSH and open the RichPLM-Pilot checkout with the same virtual environment used for jobs. For example, on Anvil use the following commands. Replace the example owner if publishing elsewhere.
+
+```bash
+cd "$PROJECT/RichPLM-Pilot"
+source .venv/bin/activate
+python -m pip install -r requirements-hub.txt
+export RICHPLM_HF_REPO="MichelNivard/RichPLM-Anvil-UniRef90"
+export RICHPLM_HF_VISIBILITY=public
+export HF_HOME="$HOME/.cache/richplm-anvil"
+unset HF_TOKEN HF_TOKEN_PATH HUGGING_FACE_HUB_TOKEN
+install -d -m 700 "$HF_HOME"
+(umask 077 && hf auth login --no-add-to-git-credential)
+hf auth whoami
+python hf_upload.py --check
+```
+
+At the login prompt select **Paste an access token** and paste the token only into the hidden prompt. For browser login instead, choose the browser option and approve the URL and short code on your laptop. Browser login can have broader permissions. With an account authorized to create repositories, you can also replace the New Model step by running `hf repos create "$RICHPLM_HF_REPO" --type model --public` after login and before `--check`. A token limited to an existing repository cannot create a new one.
+
+`--check` confirms the exact model repository, expected visibility and write access without publishing. For a private experiment, select **Private** when creating the model and set `RICHPLM_HF_VISIBILITY=private`. The uploader never changes visibility. If you see a 401 or 403, check `hf auth whoami`, repository permissions and the token scope before resubmitting.
+
+For a first deployment, check the cached login and network access from a short CPU allocation as well. This requests CPU time and uploads nothing.
+
+```bash
+srun --account "$CPU_ACCOUNT" --partition shared --nodes=1 --ntasks=1 --cpus-per-task=1 \
+  --time=00:05:00 python hf_upload.py --check
+```
+
+**After reconnecting**, activate the same environment and restore the exports for `HF_HOME`, `RICHPLM_HF_REPO`, `RICHPLM_HF_VISIBILITY`, `CPU_ACCOUNT`, `AI_ACCOUNT`, `ROOT`, `ARCHIVE` and `SIZE`. Keep `HF_TOKEN` and `HF_TOKEN_PATH` unset. The [Hub CLI](https://huggingface.co/docs/huggingface_hub/guides/cli#hf-auth-login) keeps the login under [`HF_HOME`](https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables) in your private home directory. Anvil workers must be able to read it. Keep credentials out of Git, shared project folders, Slurm scripts, command arguments and logs. To disable publication for new submissions, run `unset RICHPLM_HF_REPO`. When all transfers finish, you can run `hf auth logout` with the same `HF_HOME` and revoke the dedicated token.
+
+**Check the submission preview.** With `RICHPLM_HF_REPO` and `CPU_ACCOUNT` exported, the training preview shows the H100 jobs and one `r90-upload` job on `shared`. The CPU job waits for all the submitted jobs in that wave to end, including any that fail. It uploads only completed arms. A clean 46-hour pause with no finished models produces no Hub commit. Calibration and packing never upload. Each transfer requests four CPU cores for up to two hours. It adds no GPU-hours and has its own queue wait. The size-by-size review pause still applies.
+
+The Hub uses paths such as `100m/8-loss/final.pt` and `400m/5-loss/final.pt`. Each completed arm includes its native weights, `model.json` with the configuration and SHA-256, and `validation_curve.json`. After evaluation, the uploader adds `evaluation.json`. It adds the [model card](MODEL_CARD.md) if the Hub repository has no README. Resumable `latest.pt` files, raw logs, training examples and credentials stay off the Hub. Keep archiving the training state after each window.
+
 ### 2. Prepare one context on CPU
 
 Each context reads approximately 1.19 TB over the network, one verified shard at a time. A finished pack uses up to 1.45 TB, plus transient shard and checkpoint space. Allow at least 1.6 TB free for one active context. The three contexts together require roughly 4.2 TB for packs. The 600M and 1B runs reuse the same 1,024 pack. Choose a CPU account that can access the Hub. This preparation runs on `shared` and consumes CPU allocation.
@@ -119,7 +164,7 @@ squeue -u "$USER"
 ls -lt "$ROOT/logs"
 ```
 
-Record the printed job IDs. Use `sacct -j JOB_ID --format=JobID,State,Elapsed,ExitCode,AllocTRES` after each job. Inspect each `steps.jsonl` for finite losses and throughput, and each `validation_curve.json` for fixed-mask MLM loss. The first 3% of real residues are learning-rate warmup, followed by cosine decay to 10% of peak. The short calibration cannot establish stability through warmup. Stop and investigate non-finite gradients, repeated timeouts or unexpected exposure differences.
+Record the printed job IDs. With Hub publication configured, the last ID is the CPU upload. Check its [upload receipt](#verify-or-retry-an-upload) once the transfer finishes. Use `sacct -j JOB_ID --format=JobID,State,Elapsed,ExitCode,AllocTRES` after each job. Inspect each `steps.jsonl` for finite losses and throughput, and each `validation_curve.json` for fixed-mask MLM loss. The first 3% of real residues are learning-rate warmup, followed by cosine decay to 10% of peak. The short calibration cannot establish stability through warmup. Stop and investigate non-finite gradients, repeated timeouts or unexpected exposure differences.
 
 ### Restart a job
 
@@ -146,7 +191,7 @@ bash submit.sh evaluate --root "$ROOT" --size "$SIZE" --account "$AI_ACCOUNT" --
 squeue -u "$USER"
 ```
 
-Wait for all three `eval/*/summary.json` files, then run the checks.
+Wait for all three `eval/*/summary.json` files and the separate upload job if enabled. Verify the three evaluation summaries on the Hub, then run the checks.
 
 ```bash
 bash submit.sh review --root "$ROOT" --size "$SIZE"
@@ -157,6 +202,56 @@ mybalance
 Review checks exposure, masks, training settings and probe steps. Compare the final fixed-mask MLM negative log likelihood on all 5,000 held-out proteins (lower is better). For a separate structural check, the evaluator splits those same 5,000 proteins deterministically into 2,500 to fit fresh probes for 2,000 updates on frozen encoders and 2,500 to score them. It reports 3Di and CS219 accuracy and long-range top-L/5 contact precision (higher is better, separation ≥24 and Cα distance <8 Å). The eight-loss summary also reports angle errors in degrees. The evaluation is internal. It does not establish mutation-effect accuracy or performance on remote homologs.
 
 **Stop after each size.** Inspect the curves and matched probe results, record which setting improved and the actual GPU-hours, then decide whether the evidence and remaining balance justify the next three runs. No command schedules a larger size. To proceed, set `export SIZE=400m` and repeat steps 2–4 and evaluation. Use `600m` or `1b` only after a new review. Step 2 reuses an existing 1,024 pack.
+
+## Verify or retry an upload
+
+After a wave, inspect `$ROOT/logs/r90-upload-*.log` and `$ROOT/$SIZE/hub/receipt.json`. A successful transfer records the Hub revision and file hashes after comparing the remote files to the local copies. Check for the expected size and loss folders on the Hub. A prior receipt can cover only a subset of the models. Check all three folders again after evaluation.
+
+If a transfer failed or you enabled uploads after training, submit just the CPU job. Use `--root "$ARCHIVE"` in place of `--root "$ROOT"` when the archived copy contains all the files.
+
+```bash
+bash submit.sh upload --root "$ROOT" --size "$SIZE" --account "$CPU_ACCOUNT"
+bash submit.sh upload --root "$ROOT" --size "$SIZE" --account "$CPU_ACCOUNT" --execute
+```
+
+On a different server with internet access, install `requirements-train.txt` and `requirements-hub.txt` in the checkout, follow the same login steps and point `ROOT` at the copied results directory containing `100m/`, `400m/` or another size folder. No Slurm account, GPU or dataset pack is needed for this retry. Run the first command to preview the files and the second to transfer them.
+
+```bash
+python hf_upload.py --root "$ROOT" --size "$SIZE"
+python hf_upload.py --root "$ROOT" --size "$SIZE" --execute
+```
+
+An identical retry leaves existing files unchanged. A different file at the same path stops the upload. Check the experiment and select a fresh destination before publishing a different run. If a simultaneous commit changed the remote revision, inspect it and retry. A transfer failure leaves the local models intact.
+
+## Download a model
+
+From the RichPLM-Pilot checkout, set `RICHPLM_HF_REPO` as above and replace `REVISION_FROM_RECEIPT` with the commit ID from a verified upload or the corresponding trusted Hub commit. Downloading a public model requires no login. Choose an available model folder and a revision that contains it.
+
+```bash
+export HF_REVISION=REVISION_FROM_RECEIPT
+python - <<'PY'
+import hashlib, json, os
+from pathlib import Path
+from huggingface_hub import hf_hub_download
+from model import load_checkpoint_model
+
+def get(filename):
+    return Path(hf_hub_download(
+        repo_id=os.environ["RICHPLM_HF_REPO"], revision=os.environ["HF_REVISION"],
+        filename="100m/8-loss/" + filename,
+    ))
+
+meta = json.loads(get("model.json").read_text())
+weights = get("final.pt")
+with weights.open("rb") as f:
+    if hashlib.file_digest(f, "sha256").hexdigest() != meta["sha256"]:
+        raise ValueError("Checkpoint checksum mismatch")
+model, checkpoint = load_checkpoint_model(weights, "cpu")
+print(model.preset, checkpoint["signature"]["losses"], "losses")
+PY
+```
+
+These are native RichPLM PyTorch checkpoints. Only load a release you trust. Use Anvil's archived `latest.pt` if you need to resume training.
 
 ## Where the numbers come from
 
