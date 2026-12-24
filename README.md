@@ -72,7 +72,7 @@ The source is [RichPLM UniRef90 2025_03](https://huggingface.co/datasets/MichelN
 
 The default `--backend packed` compiles the BF16 blocks and uses PyTorch’s variable-length CUDA FlashAttention kernels. It requires no Transformer Engine installation. If those kernels are unavailable, choose `--backend native` for ordinary compiled BF16 attention.
 
-For the H200 Speedrun precision schedule, choose `--backend mixed` with a compatible NVIDIA Transformer Engine installation. The tested H200 image was `nvcr.io/nvidia/pytorch:25.06-py3`. Only inner-layer linear projections use FP8, from 3% to 80% of real residues. The first and last two layers, embeddings, attention and heads stay out of FP8. A short full-corpus calibration may measure only the BF16 warmup.
+For the H200 Speedrun precision schedule, choose `--backend mixed` with a compatible NVIDIA Transformer Engine installation. The tested H200 image was `nvcr.io/nvidia/pytorch:25.06-py3`. Its PyTorch build requires NumPy 1.x. Inside that image, install `numpy==1.26.4` and `pyarrow==19.0.1` in place of the packages in the site setup below. Only inner-layer linear projections use FP8, from 3% to 80% of real residues. The first and last two layers, embeddings, attention and heads stay out of FP8. A short full-corpus calibration may measure only the BF16 warmup.
 
 Pass the same backend to `calibrate`, `plan` and every `train` invocation. Use a fresh root when changing backend or migrating an earlier experiment. The launcher checks the engram width, backend and optimizer against the saved calibration.
 
@@ -95,7 +95,7 @@ git rev-parse HEAD
 python -m venv --system-site-packages .venv
 source .venv/bin/activate
 python -m pip install 'numpy>=2,<3' 'pyarrow>=16,<27'
-python -c 'import numpy, pyarrow, torch; print(torch.__version__, torch.version.cuda); assert torch.version.cuda'
+python -c 'import numpy, pyarrow, torch; torch.from_numpy(numpy.zeros(1)); print(torch.__version__, torch.version.cuda); assert torch.version.cuda'
 export CPU_ACCOUNT=YOUR_CPU_ACCOUNT
 export AI_ACCOUNT=YOUR_AI_ACCOUNT
 export ROOT="$SCRATCH/richplm-uniref90"
