@@ -31,7 +31,7 @@ def batch_grid(size, context):
     """Keep seven trials per mode. Stress a whole number of full crops on each GPU."""
     candidates = GRID
     if size != DEFAULT_MODEL_SIZE:
-        reference = model_batch(size)
+        reference = model_batch(size, legacy=True)
         candidates = tuple(reference * n // 4 for n in (1, 2, 3, 4, 5, 6, 8))
     return tuple((n + context // 2) // context * context for n in candidates)
 

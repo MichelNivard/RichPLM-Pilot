@@ -2,7 +2,7 @@
 
 **Start with `100m` at 512 residues.** Train three models from scratch, evaluate them together, then decide whether to start `400m` at 768. Use 1,024 for `600m` and `1b`. Each size is a separate decision. The launcher submits one phase for one size at a time.
 
-The default Anvil jobs use the Speedrun engram, grouped Muon plus AdamW and packed BF16 attention. **Recalibrate on the target H100 before training each size.** The planning estimates below use older H200 benchmarks. Under those assumptions, the first two sizes take about 427 GPU-hours and including 600M takes about 920 GPU-hours. Check the measured rates and remaining allocation at each stage. The preview submits no jobs.
+The default Anvil jobs use the Speedrun engram, grouped Muon plus AdamW and packed BF16 attention. **Recalibrate on the target H100 before training each size.** The planning estimates below use older H200 benchmarks for the three arms. See [training defaults](#uniref90-training-defaults) for the new batch sizes and the eight-loss H200 memory measurements. Under those assumptions, the first two sizes take about 427 GPU-hours and including 600M takes about 920 GPU-hours. Check the measured rates and remaining allocation at each stage. The preview submits no jobs.
 
 ```bash
 bash submit.sh plan
@@ -44,9 +44,25 @@ Each lookup returns a vector of the width below. A bias-free projection combines
 | `600m` | 32 × 1,280 | 1,024 | 128 | 30,375,680 | 662,096,930 |
 | `1b` | 36 × 1,536 | 1,024 | 128 | 30,441,472 | 1,052,827,682 |
 
-The preset determines engram width independently of context. `200m` is available through `train.py --model-size 200m`. The 15M-protein experiment used the `100m` preset with eight losses. Larger presets and other loss counts need their own measurements.
+The preset determines engram width independently of context. `200m` is available through `train.py --model-size 200m`. The 15M-protein experiment used the `100m` preset with eight losses. The larger presets have short eight-loss measurements below.
 
-Muon updates the encoder attention and feed-forward matrices with five Newton–Schulz steps. AdamW uses 10× the base rate for token, position and engram tables, 3× for prediction heads and 1× for remaining parameters. The base AdamW and Muon peaks are 0.0003 and 0.012. The `1b` preset retains its lower base rate of 0.0001 and scales Muon to 0.004. These larger-model rates are starting points. Training uses 3% warmup and cosine decay to 10% of peak by real residue count.
+Muon updates the encoder attention and feed-forward matrices with five Newton–Schulz steps. AdamW uses 10× the base rate for token, position and engram tables, 3× for prediction heads and 1× for remaining parameters. The two optimizers have independent peak rates. Both use a 3% warmup and cosine decay to 10% of peak by real residue count. The global gradient norm limit is 1.0.
+
+### UniRef90 training defaults
+
+The 1-, 5- and 8-loss arms share these settings within each size. The batch is a ceiling on padded tokens per update. The number of real residues varies with sequence length.
+
+| Preset | Padded tokens | AdamW base peak | Muon peak | Eight-loss H200 peak |
+| --- | ---: | ---: | ---: | ---: |
+| `100m` | 98,304 | 0.00030 | 0.012 | — |
+| `200m` | 49,152 | 0.00030 | 0.012 | — |
+| `400m` | 46,080 | 0.00030 | 0.012 | 56.77 GB |
+| `600m` | 36,864 | 0.00024 | 0.012 | 58.81 GB |
+| `1b` | 23,040 | 0.00008 | 0.004 | 52.35 GB |
+
+Short eight-loss H200 tests with selective FP8 used identical examples and masks within each size. Increasing the three largest batches by 50% raised throughput by 9.6%, 10.7% and 16.9%, respectively. The peaks above are sampled whole-device usage in decimal GB. They cover the tested mixed-precision path only. Verify memory on the target GPU and backend.
+
+At 1B, reducing only the AdamW base peak by 20% lowered clipping from 10 to 6 of the last 80 updates. Mean held-out MLM loss across steps 160, 200 and 240 went from 2.67635 to 2.67395 nats. The 600M preset applies the same 20% reduction by extrapolation. Its batch test used 0.00030. Only 1B received a learning-rate comparison. These single-seed checks cover early training.
 
 Use `model.load_checkpoint_model(path, device)` for inference. It reads the saved engram dimensions and supports the original Speedrun model and older checkpoints without an engram. The historical `--arm` interface retains the original encoder and AdamW. Use a fresh run directory for a new recipe. Resume an older run with its original code.
 
@@ -74,7 +90,7 @@ The default `--backend packed` compiles the BF16 blocks and uses PyTorch’s var
 
 For the H200 Speedrun precision schedule, choose `--backend mixed` with a compatible NVIDIA Transformer Engine installation. The tested H200 image was `nvcr.io/nvidia/pytorch:25.06-py3`. Its PyTorch build requires NumPy 1.x. Inside that image, install `numpy==1.26.4` and `pyarrow==19.0.1` in place of the packages in the site setup below. Only inner-layer linear projections use FP8, from 3% to 80% of real residues. The first and last two layers, embeddings, attention and heads stay out of FP8. A short full-corpus calibration may measure only the BF16 warmup.
 
-Pass the same backend to `calibrate`, `plan` and every `train` invocation. Use a fresh root when changing backend or migrating an earlier experiment. The launcher checks the engram width, backend and optimizer against the saved calibration.
+Pass the same backend to `calibrate`, `plan` and every `train` invocation. Use a fresh root when changing backend or migrating an earlier experiment. The launcher checks the batch, engram width, backend and both optimizer peaks against the saved calibration. Recalibrate after changing the batch or either peak. Keep the original checkout for any existing run.
 
 Use the [Anvil AI queue](https://support.access-ci.org/documentation/resources/anvil-ai) for the H100s. Each node has four 80 GB H100s. These jobs each request one GPU on `ai`. Purdue lists a [48-hour limit](https://docs.rcac.purdue.edu/userguides/anvil/jobs/) and separate CPU and AI accounts. Check your allocation and quotas first.
 
@@ -183,7 +199,7 @@ bash submit.sh train --root "$ROOT" --size "$SIZE" --account "$AI_ACCOUNT"
 mybalance
 ```
 
-The plan now uses the pack's exact non-padding training token count and each measured H100 rate. The training preview prints the proposed windows. If a batch runs out of memory or leaves too little headroom, reduce it **before training**. For example, on `1b` add `--batch 12288` to `calibrate`, `plan` and every `train` invocation. Recalibrate all three at that batch. Save the failed logs. For an interrupted calibration at the same batch, move the failed trial directory aside before retrying. Do not mix batch sizes within a comparison.
+The plan now uses the pack's exact non-padding training token count and each measured H100 rate. The training preview prints the proposed windows. If a batch runs out of memory or leaves too little headroom, reduce it **before training**. For example, on `1b` add `--batch 15360` to `calibrate`, `plan` and every `train` invocation. Recalibrate all three at that batch. Save the failed logs. For an interrupted calibration at the same batch, move the failed trial directory aside before retrying. Do not mix batch sizes within a comparison.
 
 ### 4. Submit one training window
 

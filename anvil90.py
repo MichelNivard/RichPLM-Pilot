@@ -143,12 +143,16 @@ def commands(args):
     if args.action == "review":
         review(run, pack, tokens)
         return
+    if args.action in ("calibrate", "train"):
+        muon_peak = speedrun_settings(size, args.backend)["muon_peak"]
+        print(f"{size} context={context} batch={batch} AdamW={model_peak_lr(size):g} Muon={muon_peak:g}")
     if args.action == "train":
         for k in LOSS_COUNTS:
             curve = run / str(k) / "validation_curve.json"
             if curve.exists():
                 sig = read(curve)["signature"]
                 if (sig["losses"] != k or sig["batch"] != batch
+                        or (size != "100m" and sig.get("peak_lr") != model_peak_lr(size))
                         or sig["pack"] != sha256(pack / "manifest.json")
                         or any(sig.get(key) != value for key, value in
                                speedrun_settings(size, args.backend).items())):

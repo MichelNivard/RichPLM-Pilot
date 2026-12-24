@@ -64,7 +64,8 @@ def artifacts(run, size):
             recipe = speedrun_settings(size, sig["backend"])
             if any(sig.get(key) != value for key, value in recipe.items()):
                 raise ValueError(f"Unexpected Speedrun settings for {size}/{k}")
-        stream = (width, sig.get("backend"), sig["pack"], sig["geo"], sig["seed"], sig["batch"], ck["position"], history["mask_hash"])
+        stream = (width, sig.get("backend"), sig["pack"], sig["geo"], sig["seed"], sig["batch"],
+                  sig.get("peak_lr"), ck["position"], history["mask_hash"])
         if common is not None and stream != common:
             raise ValueError("The completed arms do not share the same backbone, training data and masks")
         common = stream

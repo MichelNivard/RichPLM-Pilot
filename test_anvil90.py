@@ -100,6 +100,37 @@ class AnvilTest(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("--backend") + 1], "mixed")
             self.assertNotIn("--compile", cmd)
 
+    def test_calibration_and_training_use_the_same_large_batches(self):
+        packs = {ctx: self.pack(ctx) for ctx in (768, 1024)}
+        for size, batch in (("400m", 46080), ("600m", 36864), ("1b", 23040)):
+            for action in ("calibrate", "train"):
+                with self.subTest(size=size, action=action):
+                    if action == "train":
+                        self.calibrations(size, packs[a.RUN_CONTEXT[size]])
+                    self.submit.reset_mock()
+                    self.invoke(action, "--size", size, "--execute")
+                    self.assertEqual(self.submit.call_count, 3)
+                    for call in self.submit.call_args_list:
+                        cmd = call.args[0]
+                        self.assertEqual(cmd[cmd.index("--padded-tokens") + 1], str(batch))
+
+    def test_old_adam_rate_cannot_resume_or_calibrate(self):
+        size = "600m"
+        pack = self.pack(1024)
+        self.calibrations(size, pack)
+        cal = self.root / size / "cal-36864/8/calibration.json"
+        previous = json.loads(cal.read_text()) | {"peak_lr": 3e-4}
+        cal.write_text(json.dumps(previous))
+        with self.assertRaises(SystemExit):
+            self.invoke("train", "--size", size, "--execute")
+        self.calibrations(size, pack)
+        folder = self.root / size / "8"
+        folder.mkdir(parents=True)
+        (folder / "validation_curve.json").write_text(json.dumps({"signature": previous}))
+        with self.assertRaises(SystemExit):
+            self.invoke("train", "--size", size, "--execute")
+        self.submit.assert_not_called()
+
     def test_stale_or_mismatched_calibration_is_rejected(self):
         pack = self.pack(1024)
         self.calibrations("600m", pack)
