@@ -2,7 +2,7 @@
 
 **Start with `100m` at 512 residues.** Train three models from scratch, evaluate them together, then decide whether to start `400m` at 768. Use 1,024 for `600m` and `1b`. Each size is a separate decision. The launcher submits one phase for one size at a time.
 
-Assuming **1,000 H100 GPU-hours** are available and H100 throughput equal to the measured H200 rates, plan for **427 hours through 400M**. Adding 600M brings the estimate to **920 hours**. I would run 600M only after checking the measured balance. The full 1B comparison adds **733 hours** and needs more allocation after the first two sizes. No training starts when you preview the plan.
+The default Anvil jobs use the Speedrun engram, grouped Muon plus AdamW and packed BF16 attention. **Recalibrate on the target H100 before training each size.** The planning estimates below use older H200 benchmarks. Under those assumptions, the first two sizes take about 427 GPU-hours and including 600M takes about 920 GPU-hours. Check the measured rates and remaining allocation at each stage. The preview submits no jobs.
 
 ```bash
 bash submit.sh plan
@@ -30,6 +30,26 @@ Each model gets one H100. Three jobs can run concurrently when capacity permits.
 
 At **80% of H200 speed**, the cumulative budgets become 126, 530, 1,144 and 2,059 GPU-hours. In that case, stop after 400M on a 1,000-hour allocation. Even skipping 600M, the first two sizes plus 1B cost about 1,160 GPU-hours at parity. If 1B is the scientific priority, 100M followed directly by 1B would cost about 835 GPU-hours at parity.
 
+## Speedrun encoder
+
+The 1-, 5- and 8-loss runs share the encoder from the [15M-protein Speedrun recipe](https://github.com/MichelNivard/RichPLM-Speedrun-HF/tree/1fa435bee3e5d5d813a633953492923453c23231). The engram reads **only the corrupted amino-acid sequence**. One table uses neighbours at −1 and +1. The other uses −2, −1, +1 and +2. Both exclude the centre. The alphabet contains 20 residues, a boundary and a mask. Keys are formed separately for each chain before packing.
+
+Each lookup returns a vector of the width below. A bias-free projection combines the two vectors, then a learned gain per channel, initialized to 0.25, scales the addition to the token and position embeddings. All transformer layers are retained. Dropout is zero. No structural labels, protein names or family annotations enter the network.
+
+| Backbone preset | Layers × hidden width | Context shown | Width per lookup | Engram parameters | Total with 8 losses |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `100m` | 16 × 768 | 512 | 64 | 15,122,432 | 129,361,186 |
+| `200m` | 16 × 1,024 | 512 | 64 | 15,155,456 | 217,805,090 |
+| `400m` | 32 × 1,024 | 768 | 64 | 15,155,456 | 419,607,074 |
+| `600m` | 32 × 1,280 | 1,024 | 128 | 30,375,680 | 662,096,930 |
+| `1b` | 36 × 1,536 | 1,024 | 128 | 30,441,472 | 1,052,827,682 |
+
+The preset determines engram width independently of context. `200m` is available through `train.py --model-size 200m`. The 15M-protein experiment used the `100m` preset with eight losses. Larger presets and other loss counts need their own measurements.
+
+Muon updates the encoder attention and feed-forward matrices with five Newton–Schulz steps. AdamW uses 10× the base rate for token, position and engram tables, 3× for prediction heads and 1× for remaining parameters. The base AdamW and Muon peaks are 0.0003 and 0.012. The `1b` preset retains its lower base rate of 0.0001 and scales Muon to 0.004. These larger-model rates are starting points. Training uses 3% warmup and cosine decay to 10% of peak by real residue count.
+
+Use `model.load_checkpoint_model(path, device)` for inference. It reads the saved engram dimensions and supports the original Speedrun model and older checkpoints without an engram. The historical `--arm` interface retains the original encoder and AdamW. Use a fresh run directory for a new recipe. Resume an older run with its original code.
+
 ## What the three models learn
 
 Each model starts from the same encoder initialization and sees the same crops, minibatch order and masked positions within a size. Inputs are amino acids only. The number in each run directory identifies the loss recipe.
@@ -49,6 +69,12 @@ The source is [RichPLM UniRef90 2025_03](https://huggingface.co/datasets/MichelN
 ## Run the experiment
 
 ### 1. Set up on Anvil
+
+The default `--backend packed` compiles the BF16 blocks and uses PyTorch’s variable-length CUDA FlashAttention kernels. It requires no Transformer Engine installation. If those kernels are unavailable, choose `--backend native` for ordinary compiled BF16 attention.
+
+For the H200 Speedrun precision schedule, choose `--backend mixed` with a compatible NVIDIA Transformer Engine installation. The tested H200 image was `nvcr.io/nvidia/pytorch:25.06-py3`. Only inner-layer linear projections use FP8, from 3% to 80% of real residues. The first and last two layers, embeddings, attention and heads stay out of FP8. A short full-corpus calibration may measure only the BF16 warmup.
+
+Pass the same backend to `calibrate`, `plan` and every `train` invocation. Use a fresh root when changing backend or migrating an earlier experiment. The launcher checks the engram width, backend and optimizer against the saved calibration.
 
 Use the [Anvil AI queue](https://support.access-ci.org/documentation/resources/anvil-ai) for the H100s. Each node has four 80 GB H100s. These jobs each request one GPU on `ai`. Purdue lists a [48-hour limit](https://docs.rcac.purdue.edu/userguides/anvil/jobs/) and separate CPU and AI accounts. Check your allocation and quotas first.
 
@@ -79,7 +105,7 @@ mkdir -p "$ROOT" "$ARCHIVE"
 git rev-parse HEAD > "$ARCHIVE/code-commit.txt"
 ```
 
-Use a fresh `ROOT` for a new experiment. For a first check without Slurm, run `OMP_NUM_THREADS=1 python -m unittest test_recipes test_uniref90 test_anvil90` on a CPU worker. Keep the checkout, Python environment, pack path and batch unchanged across restarts. Store active files on scratch and copy checkpoints to durable storage after each wave. [Purdue documents a 30-day scratch purge](https://docs.rcac.purdue.edu/userguides/anvil/using_ai_agents/). Keep a durable copy of any pack you need after a long pause, or rebuild it from the pinned input and check the manifest hash.
+Use a fresh `ROOT` for a new experiment. For a first check without Slurm, run `OMP_NUM_THREADS=1 python -m unittest test_engram test_recipes test_uniref90 test_anvil90` on a CPU worker. Keep the checkout, Python environment, pack path and batch unchanged across restarts. Store active files on scratch and copy checkpoints to durable storage after each wave. [Purdue documents a 30-day scratch purge](https://docs.rcac.purdue.edu/userguides/anvil/using_ai_agents/). Keep a durable copy of any pack you need after a long pause, or rebuild it from the pinned input and check the manifest hash.
 
 ### Set up Hugging Face uploads
 
@@ -149,7 +175,7 @@ bash submit.sh calibrate --root "$ROOT" --size "$SIZE" --account "$AI_ACCOUNT" -
 squeue -u "$USER"
 ```
 
-Wait for the three jobs. Each requests 30 minutes and runs a disposable 20-minute trial, including two maximum-length batches with optimizer state allocated by the second step. It uses compiled BF16, fused AdamW and the selected context. Check `$ROOT/$SIZE/cal-*/{1,5,8}/calibration.json` and the logs. The launcher requires matching H100 measurements for all three models, at least 200 optimizer steps and at least 10% spare VRAM by peak PyTorch reservation. It discards the first 100 steps for throughput.
+Wait for the three jobs. Each requests 30 minutes and runs a disposable 20-minute trial, including two maximum-length batches with optimizer state allocated by the second step. It uses the same encoder, precision path, optimizer, batch and context as training. Check `$ROOT/$SIZE/cal-*/{1,5,8}/calibration.json` and the logs. The launcher requires matching H100 measurements for all three models, at least 200 optimizer steps and at least 10% spare VRAM by peak PyTorch reservation. It discards the first 100 steps for throughput.
 
 ```bash
 bash submit.sh plan --root "$ROOT" --size "$SIZE"
@@ -260,6 +286,8 @@ PY
 These are native RichPLM PyTorch checkpoints. Only load a release you trust. Use Anvil's archived `latest.pt` if you need to resume training.
 
 ## Where the numbers come from
+
+These are historical H200 measurements **before the Speedrun changes**. The parameter counts here describe those older models. Use the [new encoder table](#speedrun-encoder) above for current sizes.
 
 | Preset | Approx. parameters | Context | Padded tokens/update | Peak LR | H200 real residues/s | H200 memory |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

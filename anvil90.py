@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 from fetch import sha256
-from protocol import LOSS_COUNTS, RUN_CONTEXT, model_batch, model_peak_lr
+from protocol import LOSS_COUNTS, RUN_CONTEXT, model_batch, model_peak_lr, speedrun_settings
 from uniref90 import DATASET, REVISION, ROWS
 
 HERE = Path(__file__).resolve().parent
@@ -49,16 +49,17 @@ def verify_pack(pack, context):
     return splits["train"]["tokens"]
 
 
-def measure(path, size, batch, k, pack):
+def measure(path, size, batch, k, pack, backend="packed"):
     """Use elapsed intervals after two stress batches and the first 100 steps."""
     trial = read(path / "calibration.json")
     expected = dict(model_size=size, max_length=RUN_CONTEXT[size], batch=batch, losses=k,
                     pack=sha256(pack / "manifest.json"), geo=sha256(pack / "geometry/manifest.json"),
-                    device="cuda", gpus=1, tiny=False, compile=True, compile_mode="blocks",
-                    distance_mode="full", peak_lr=model_peak_lr(size))
+                    device="cuda", gpus=1, tiny=False, compile=backend != "mixed",
+                    compile_mode="blocks" if backend != "mixed" else None,
+                    distance_mode="full", peak_lr=model_peak_lr(size), **speedrun_settings(size, backend))
     if ("H100" not in trial["gpu"] or any(trial.get(f) != v for f, v in expected.items())
             or not 0 < trial["peak_fraction"] <= 0.90):
-        raise ValueError(f"{path} needs matching H100 calibration and 10% memory headroom")
+        raise ValueError(f"{path} needs fresh matching H100 calibration for {backend} and 10% memory headroom")
     intervals = [json.loads(line) for line in (path / "steps.jsonl").read_text().splitlines()]
     tokens = seconds = previous = 0
     for row in intervals:
@@ -78,13 +79,13 @@ def plan(args):
     cumulative = 0
     for size, ctx in RUN_CONTEXT.items():
         pack = args.root / f"pack-{ctx}"
-        tokens, source, speeds = TOKENS[ctx], "H200 forecast", rates(size)
+        tokens, source, speeds = TOKENS[ctx], "pre-Speedrun H200 estimate", rates(size)
         if (pack / "manifest.json").is_file():
             tokens = verify_pack(pack, ctx)
             batch = args.batch if size == args.size and args.batch else model_batch(size)
             cal = args.root / size / f"cal-{batch}"
             if all((cal / str(k) / "calibration.json").exists() for k in LOSS_COUNTS):
-                speeds = {k: measure(cal / str(k), size, batch, k, pack) for k in LOSS_COUNTS}
+                speeds = {k: measure(cal / str(k), size, batch, k, pack, args.backend) for k in LOSS_COUNTS}
                 source = "H100 observed"
             else:
                 source += ", exact pack"
@@ -148,9 +149,11 @@ def commands(args):
             if curve.exists():
                 sig = read(curve)["signature"]
                 if (sig["losses"] != k or sig["batch"] != batch
-                        or sig["pack"] != sha256(pack / "manifest.json")):
+                        or sig["pack"] != sha256(pack / "manifest.json")
+                        or any(sig.get(key) != value for key, value in
+                               speedrun_settings(size, args.backend).items())):
                     raise ValueError(f"{curve} already uses another configuration")
-        measured = {k: measure(cal / str(k), size, batch, k, pack) for k in LOSS_COUNTS}
+        measured = {k: measure(cal / str(k), size, batch, k, pack, args.backend) for k in LOSS_COUNTS}
         raw, jobs, total = estimate(tokens, measured)
         print("H100 real residues/s", {k: round(v) for k, v in measured.items()})
         print("One pass hours", [round(h, 1) for h in raw], "jobs", jobs, "stage GPU-h", round(total, 1))
@@ -167,6 +170,8 @@ def commands(args):
         out = cal / str(k) if sweep else folder
         marker = "calibration.json" if sweep else "final.pt"
         if (out / marker).exists():
+            if sweep:
+                measure(out, size, batch, k, pack, args.backend)
             continue
         if sweep and (out / "steps.jsonl").exists():
             raise ValueError(f"move aside interrupted calibration {out} before retrying")
@@ -176,7 +181,7 @@ def commands(args):
                    else ["--minutes", WINDOW * 60, "--save-every", 4000, "--log-every", 100])
         yield k, out, "00:30:00" if sweep else "48:00:00", [
             "train.py", pack, out, "--losses", k, "--model-size", size, "--padded-tokens", batch,
-            "--compile", *options,
+            "--backend", args.backend, *([] if args.backend == "mixed" else ["--compile"]), *options,
         ]
 
 
@@ -217,6 +222,8 @@ def main():
                         default="plan", nargs="?")
     parser.add_argument("--root", type=Path, default=Path("work/uniref90"))
     parser.add_argument("--size", choices=RUN_CONTEXT, default="100m")
+    parser.add_argument("--backend", choices=("packed", "native", "mixed"), default="packed",
+                        help="use the same encoder execution for calibration, plan and training")
     parser.add_argument("--batch", type=int, help="override this size's padded batch in calibration and training")
     parser.add_argument("--speed-factor", type=float, default=1.0, help="plan only, throughput multiplier")
     parser.add_argument("--account", help="CPU account for pack, AI account for compute")

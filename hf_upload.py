@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from protocol import LOSS_COUNTS, RUN_CONTEXT, loss_recipe
+from protocol import LOSS_COUNTS, RUN_CONTEXT, loss_recipe, speedrun_settings
 from uniref90 import DATASET, REVISION
 
 
@@ -35,7 +35,7 @@ def artifacts(run, size):
     """Allow only finished native checkpoints, their metrics and compact provenance."""
     from huggingface_hub import CommitOperationAdd
     import torch
-    from model import Preset
+    from model import Preset, checkpoint_engram_width
 
     expected = Preset.for_size(size, RUN_CONTEXT[size]).to_dict()
     common = None
@@ -59,9 +59,14 @@ def artifacts(run, size):
                 or (epoch, cursor) != (0, step) or min(step, tokens, proteins) < 1
                 or (last["step"], last["tokens"], last["proteins"]) != (step, tokens, proteins)):
             raise ValueError(f"Invalid or unfinished {size}/{k} model or validation curve")
-        stream = (sig["pack"], sig["geo"], sig["seed"], sig["batch"], ck["position"], history["mask_hash"])
+        width = checkpoint_engram_width(ck["model_state_dict"], sig)
+        if width:
+            recipe = speedrun_settings(size, sig["backend"])
+            if any(sig.get(key) != value for key, value in recipe.items()):
+                raise ValueError(f"Unexpected Speedrun settings for {size}/{k}")
+        stream = (width, sig.get("backend"), sig["pack"], sig["geo"], sig["seed"], sig["batch"], ck["position"], history["mask_hash"])
         if common is not None and stream != common:
-            raise ValueError("The completed arms do not share the same training data and masks")
+            raise ValueError("The completed arms do not share the same backbone, training data and masks")
         common = stream
         prefix = f"{size}/{k}-loss/"
         weights = CommitOperationAdd(prefix + "final.pt", model)

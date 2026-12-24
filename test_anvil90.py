@@ -45,7 +45,7 @@ class AnvilTest(unittest.TestCase):
                         peak_fraction=fraction, max_length=a.RUN_CONTEXT[size], compile=True,
                         compile_mode="blocks", device="cuda", gpus=1, tiny=False, distance_mode="full",
                         peak_lr=a.model_peak_lr(size), pack=a.sha256(pack / "manifest.json"),
-                        geo=a.sha256(pack / "geometry/manifest.json"))
+                        geo=a.sha256(pack / "geometry/manifest.json"), **a.speedrun_settings(size, "packed"))
             (path / "calibration.json").write_text(json.dumps(data))
             (path / "steps.jsonl").write_text("".join(
                 json.dumps(dict(step=i, tokens=i * batch, tokens_s=100000)) + "\n"
@@ -90,6 +90,29 @@ class AnvilTest(unittest.TestCase):
         self.assertEqual(self.submit.call_count, 2)
         with self.assertRaises(SystemExit):
             self.invoke("evaluate", "--size", "1b", "--execute")
+
+    def test_mixed_uses_transformer_engine_without_compilation(self):
+        self.pack(1024)
+        self.invoke("calibrate", "--size", "600m", "--backend", "mixed", "--execute")
+        self.assertEqual(self.submit.call_count, 3)
+        for call in self.submit.call_args_list:
+            cmd = call.args[0]
+            self.assertEqual(cmd[cmd.index("--backend") + 1], "mixed")
+            self.assertNotIn("--compile", cmd)
+
+    def test_stale_or_mismatched_calibration_is_rejected(self):
+        pack = self.pack(1024)
+        self.calibrations("600m", pack)
+        for backend in ("native", "mixed"):
+            with self.assertRaises(SystemExit):
+                self.invoke("train", "--size", "600m", "--backend", backend, "--execute")
+        trial = self.root / "600m" / f"cal-{a.model_batch('600m')}" / "8/calibration.json"
+        data = json.loads(trial.read_text())
+        data["engram_width"] = 64
+        trial.write_text(json.dumps(data))
+        with self.assertRaises(SystemExit):
+            self.invoke("train", "--size", "600m", "--execute")
+        self.submit.assert_not_called()
 
     def test_upload_follows_wave_on_cpu(self):
         pack = self.pack(512)
