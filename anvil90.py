@@ -18,14 +18,26 @@ VALID = 5000
 WINDOW = 46  # hours inside a 48-hour reservation
 # See README for the length sample, measurements and extrapolations.
 TOKENS = {512: 39.56e9, 768: 42.52e9, 1024: 43.42e9}
-JOINT = {"400m": 125376.68, "600m": 83633.31, "1b": 55949.59}
+# Eight-loss H200 Muon trials, in non-padding residues/s. At 100m the
+# packed proxy is muon-nodrop, the mixed run is engram-groups-mixed.
+# The other trials used the original (smaller) batches. Recover the 400m
+# and 1b packed rates from the reported mixed/packed throughput ratios.
+PACKED_H200 = {"100m": 282_385_238 / 686.001, "400m": 142_782 / 1.126,
+               "600m": 79_413, "1b": 51_984 / 1.166}
+MIXED_H200 = {"100m": 282_385_238 / 627.306, "400m": 142_782,
+              "600m": 93_028, "1b": 51_984}
+# Measured with selective FP8. Transferring the gains to BF16 is an estimate.
+BATCH_GAIN = {"400m": 1.096, "600m": 1.107, "1b": 1.169}
 
 
-def rates(size):
-    if size == "100m":
-        return {1: 398757, 5: 378000, 8: 372000}
-    speed = JOINT[size]
-    return {1: speed, 5: speed, 8: speed / 1.06}
+def rates(size, backend="packed", batch=None):
+    """Use one eight-loss proxy for all arms until per-arm H100 calibration."""
+    mixed = backend == "mixed"
+    speed = (MIXED_H200 if mixed else PACKED_H200)[size]
+    if size in BATCH_GAIN and (batch is None or batch >= model_batch(size)):
+        # Direct 1b retest with the selected AdamW peak supersedes the ratio.
+        speed = 61_373 if mixed and size == "1b" else speed * BATCH_GAIN[size]
+    return dict.fromkeys(LOSS_COUNTS, speed)
 
 
 def estimate(tokens, speeds, factor=1.0):
@@ -77,17 +89,24 @@ def measure(path, size, batch, k, pack, backend="packed"):
 def plan(args):
     print("Size  ctx  real B    GPU-h 1 / 5 / 8    jobs 1/5/8    stage h   cumulative h   rates")
     cumulative = 0
+    used_proxy = False
     for size, ctx in RUN_CONTEXT.items():
         pack = args.root / f"pack-{ctx}"
-        tokens, source, speeds = TOKENS[ctx], "pre-Speedrun H200 estimate", rates(size)
-        if (pack / "manifest.json").is_file():
-            tokens = verify_pack(pack, ctx)
-            batch = args.batch if size == args.size and args.batch else model_batch(size)
-            cal = args.root / size / f"cal-{batch}"
-            if all((cal / str(k) / "calibration.json").exists() for k in LOSS_COUNTS):
-                speeds = {k: measure(cal / str(k), size, batch, k, pack, args.backend) for k in LOSS_COUNTS}
-                source = "H100 observed"
-            else:
+        batch = args.batch if size == args.size and args.batch else model_batch(size)
+        has_pack = (pack / "manifest.json").is_file()
+        tokens = verify_pack(pack, ctx) if has_pack else TOKENS[ctx]
+        cal = args.root / size / f"cal-{batch}"
+        if has_pack and all((cal / str(k) / "calibration.json").exists() for k in LOSS_COUNTS):
+            speeds = {k: measure(cal / str(k), size, batch, k, pack, args.backend) for k in LOSS_COUNTS}
+            source = "H100 observed"
+        else:
+            used_proxy = True
+            speeds = rates(size, args.backend, batch)
+            proxy = "mixed" if args.backend == "mixed" else "packed"
+            source = f"H200 Muon {proxy} estimate (~{speeds[8]:,.0f} residues/s)"
+            if batch != model_batch(size):
+                source += ", custom batch proxy"
+            if has_pack:
                 source += ", exact pack"
         raw, jobs, stage = estimate(tokens, speeds, args.speed_factor)
         cumulative += stage
@@ -95,6 +114,14 @@ def plan(args):
         chunks = "/".join(map(str, jobs))
         print(f"{size:5} {ctx:4} {tokens / 1e9:7.2f}  {hours}   {chunks:>7}   "
               f"{stage:8.1f}     {cumulative:8.1f}     {source}")
+    if used_proxy:
+        print("H200 estimates use eight-loss rates for all arms until H100 calibration.")
+        if args.backend != "mixed":
+            print("Packed BF16 assumes the larger batches give the same gains as mixed precision.")
+        if args.backend == "native":
+            print("Native BF16 is unmeasured. The packed proxy may overstate native throughput.")
+    if args.speed_factor != 1.0:
+        print(f"Hours and jobs use {args.speed_factor:g} times the reference rates, including H100 observations.")
     print("Stage includes 10% training margin plus 7.5 GPU-h for calibration and probes.")
     print("Cumulative assumes every size in order. Queue, CPU prep and manual pauses are separate.")
 

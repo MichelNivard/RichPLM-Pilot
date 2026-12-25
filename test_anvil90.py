@@ -177,11 +177,58 @@ class AnvilTest(unittest.TestCase):
             self.assertNotIn("--gpus-per-node=1", retry)
             self.assertFalse(any(flag.startswith("--dependency") for flag in retry))
 
-    def test_budget_and_context(self):
+    def test_muon_previews(self):
         self.assertEqual(list(a.RUN_CONTEXT.values()), [512, 768, 1024, 1024])
-        total = 0
-        for size, waves in zip(a.RUN_CONTEXT, (1, 3, 4, 6)):
-            _, jobs, hours = a.estimate(a.TOKENS[a.RUN_CONTEXT[size]], a.rates(size))
-            self.assertEqual(jobs, [waves] * 3)
-            total += hours
-        self.assertAlmostEqual(total, 1652.9, delta=0.1)
+        for backend, rates, jobs, totals, slower in (
+            ("packed", (411640, 138978, 87910, 52118), (1, 3, 4, 6),
+             (95.6, 383.5, 843.8, 1615.0), (117.6, 475.7, 1049.1, 2011.2)),
+            ("mixed", (450155, 156489, 102982, 61373), (1, 2, 3, 5),
+             (88.1, 344.6, 738.6, 1394.6), (108.2, 427.0, 917.6, 1735.8)),
+        ):
+            for factor, expected in ((1.0, totals), (0.8, slower)):
+                with self.subTest(backend=backend, factor=factor):
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        self.invoke("plan", "--backend", backend, "--speed-factor", str(factor))
+                    rows = out.getvalue().splitlines()[1:5]
+                    self.assertEqual(len(rows), len(a.RUN_CONTEXT))
+                    for i, size in enumerate(a.RUN_CONTEXT):
+                        row = rows[i].split()
+                        self.assertEqual(row[0], size)
+                        self.assertEqual(float(row[10]), expected[i])
+                        self.assertIn(f"H200 Muon {backend} estimate", rows[i])
+                        self.assertIn(f"{rates[i]:,} residues/s", rows[i])
+                        self.assertEqual(row[3], row[5])
+                        self.assertEqual(row[3], row[7])
+                        if factor == 1:
+                            self.assertEqual(row[8], "/".join([str(jobs[i])] * 3))
+        self.submit.assert_not_called()
+
+    def test_smaller_batch_and_native_are_labeled(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.invoke("plan", "--size", "1b", "--batch", "15360", "--backend", "mixed")
+        self.assertIn("51,984 residues/s), custom batch proxy", out.getvalue())
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.invoke("plan", "--backend", "native")
+        self.assertIn("Native BF16 is unmeasured", out.getvalue())
+        self.submit.assert_not_called()
+
+    def test_plan_replaces_estimates_with_each_measured_h100_rate(self):
+        pack = self.pack(1024)
+        self.calibrations("600m", pack)
+        for k, speed in ((1, 150000), (5, 120000)):
+            log = self.root / "600m" / "cal-36864" / str(k) / "steps.jsonl"
+            rows = [json.loads(line) for line in log.read_text().splitlines()]
+            log.write_text("".join(json.dumps(dict(row, tokens_s=speed)) + "\n" for row in rows))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.invoke("plan")
+        rows = out.getvalue().splitlines()
+        self.assertEqual(rows[3].split()[:8], ["600m", "1024", "43.00", "79.6", "/", "99.5", "/", "119.4"])
+        self.assertIn("H100 observed", rows[3])
+        self.assertNotIn("H200", rows[3])
+        self.assertIn("H200 Muon packed estimate", rows[4])
+        self.assertIn("exact pack", rows[4])
+        self.submit.assert_not_called()

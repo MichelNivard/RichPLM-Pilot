@@ -2,11 +2,13 @@
 
 **Start with `100m` at 512 residues.** Train three models from scratch, evaluate them together, then decide whether to start `400m` at 768. Use 1,024 for `600m` and `1b`. Each size is a separate decision. The launcher submits one phase for one size at a time.
 
-The default Anvil jobs use the Speedrun engram, grouped Muon plus AdamW and packed BF16 attention. **Recalibrate on the target H100 before training each size.** The planning estimates below use older H200 benchmarks for the three arms. See [training defaults](#uniref90-training-defaults) for the new batch sizes and the eight-loss H200 memory measurements. Under those assumptions, the first two sizes take about 427 GPU-hours and including 600M takes about 920 GPU-hours. Check the measured rates and remaining allocation at each stage. The preview submits no jobs.
+The Anvil jobs use the Speedrun engram, Muon for encoder matrices and grouped AdamW for the other parameters. At the [projected H200 rates](#time-and-allocation), the default packed BF16 runs take about **384 GPU-hours through 400M** and **844 through 600M**. With selective FP8, those estimates fall to **345** and **739 GPU-hours**. **Calibrate on the target H100 before training each size.** The previews below submit no jobs.
 
 ```bash
 bash submit.sh plan
 bash submit.sh plan --speed-factor 0.8
+bash submit.sh plan --backend mixed
+bash submit.sh plan --backend mixed --speed-factor 0.8
 ```
 
 [Run the experiment](#run-the-experiment) · [Hugging Face setup](#set-up-hugging-face-uploads) · [Retry an upload](#verify-or-retry-an-upload) · [Restart a job](#restart-a-job) · [Evaluate and pause](#evaluate-and-pause) · [Measurement details](#where-the-numbers-come-from)
@@ -51,18 +53,26 @@ The [release totals](https://huggingface.co/datasets/MichelNivard/RichPLM-UniRef
 
 ### Time and allocation
 
-Each model gets one H100. Three jobs can run concurrently when capacity permits. The three training columns below are hours on one GPU before overhead. The stage budget sums all three, adds 10% for startup, checkpoints, in-loop validation and variability, then allows 1.5 GPU-hours for calibration and 6 for evaluation. Each scheduled training window allows 46 hours with a 48-hour Slurm limit. The job count includes the 10% margin and rounds up separately per model.
+**With 1,000 GPU-hours, the decision point is 600M.** If the H100s sustain 80% of the projected H200 rates, all three sizes through 600M would take about **1,049 GPU-hours with packed BF16** or **918 with selective FP8**. Check the measured plan and the remaining balance after 400M.
 
-| Size | Context | Estimated real residues | 1 loss | 5 losses | 8 losses | Training jobs per model | Stage GPU-h | Cumulative GPU-h |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `100m` | 512 | 39.56B | 27.6 | 29.1 | 29.5 | 1 | 102.3 | 102.3 |
-| `400m` | 768 | 42.52B | 94.2 | 94.2 | 99.9 | 3 | 324.6 | 426.9 |
-| `600m` | 1,024 | 43.42B | 144.2 | 144.2 | 152.9 | 4 | 492.9 | 919.8 |
-| `1b` | 1,024 | 43.42B | 215.6 | 215.6 | 228.5 | 6 | 733.1 | 1,652.9 |
+The table covers a full pass for each of the 1-, 5- and 8-loss models. Mixed uses BF16 with selective FP8 in the middle layers. Only the eight-loss model has Muon timings, so the preview budgets the same training time for each model. The [rate estimates](#where-the-numbers-come-from) assume the larger batches improve BF16 throughput as much as they improved mixed precision. Without that gain, packed BF16 would take about **919 GPU-hours through 600M** at the original batch rates. Once all three H100 calibrations for a size are available, the planner uses each model’s measured rate.
 
-**Elapsed time depends on scheduling.** If the three arms start together, allow roughly 33, 110, 168 and 251 hours of training respectively including margin, plus calibration and evaluation. Jobs exit on completion, so the final reservation can be short in practice. These estimates exclude queue waits, CPU preparation, transfer and human review. Full reservations for the first three sizes would sum to 1,152 training GPU-hours if every job ran its entire 48 hours. Check the actual balance before each submission. The launcher does not enforce an account-wide spending cap.
+| Backend | Size | Context | Real residues | Hours per model | Jobs per model | Stage GPU-h | Cumulative GPU-h | Cumulative at 80% |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Packed BF16 | `100m` | 512 | 39.56B | 26.7 | 1 | 95.6 | 95.6 | 117.6 |
+| Packed BF16 | `400m` | 768 | 42.52B | 85.0 | 3 | 288.0 | 383.5 | 475.7 |
+| Packed BF16 | `600m` | 1,024 | 43.42B | 137.2 | 4 | 460.3 | 843.8 | 1,049.1 |
+| Packed BF16 | `1b` | 1,024 | 43.42B | 231.4 | 6 | 771.2 | 1,615.0 | 2,011.2 |
+| Mixed | `100m` | 512 | 39.56B | 24.4 | 1 | 88.1 | 88.1 | 108.2 |
+| Mixed | `400m` | 768 | 42.52B | 75.5 | 2 | 256.6 | 344.6 | 427.0 |
+| Mixed | `600m` | 1,024 | 43.42B | 117.1 | 3 | 394.0 | 738.6 | 917.6 |
+| Mixed | `1b` | 1,024 | 43.42B | 196.5 | 5 | 656.0 | 1,394.6 | 1,735.8 |
 
-At **80% of H200 speed**, the cumulative budgets become 126, 530, 1,144 and 2,059 GPU-hours. In that case, stop after 400M on a 1,000-hour allocation. Even skipping 600M, the first two sizes plus 1B cost about 1,160 GPU-hours at parity. If 1B is the scientific priority, 100M followed directly by 1B would cost about 835 GPU-hours at parity.
+Each model runs on one GPU. Hours per model exclude overhead. The stage budget sums the three runs, adds 10% for startup, checkpoints, in-loop validation and variability, then adds 1.5 GPU-hours for calibration and 6 for evaluation. Each backend starts a separate cumulative total. Only the last column applies the 0.8 speed factor. This leaves the 7.5 fixed hours per stage unchanged. The planner applies `--speed-factor` to all rates, including local measurements. Totals use unrounded values.
+
+**Elapsed time depends on scheduling.** With three GPUs running concurrently at the projected rates, allow about 29, 93, 151 and 255 hours of training by size for packed BF16, or 27, 83, 129 and 216 for mixed precision, including the margin. Add calibration, evaluation, CPU preparation, transfers, queue waits and review. For a direct jump from 100M to 1B, budget about 867 GPU-hours with packed BF16 or 744 with mixed precision at the projected rates.
+
+Each training job allows 46 hours under a 48-hour Slurm limit. The job count rounds up separately for each model after the 10% margin. Jobs exit on completion. If every reservation through 600M ran the full 48 hours, training alone would use 1,152 GPU-hours for packed BF16 or 864 for mixed precision at the listed job counts. The launcher does not enforce an account-wide cap.
 
 ## Speedrun encoder
 
@@ -337,18 +347,20 @@ These are native RichPLM PyTorch checkpoints. Only load a release you trust. Use
 
 ## Where the numbers come from
 
-These are historical H200 measurements **before the Speedrun changes**. The parameter counts here describe those older models. Use the [new encoder table](#speedrun-encoder) above for current sizes.
+[The planner](anvil90.py) uses eight-loss Muon runs on one H200. Rates count real residues per second, excluding padding. The first pair of rates below describes the reference batches. The last pair gives the approximate rates used for the [current batch sizes](#uniref90-training-defaults).
 
-| Preset | Approx. parameters | Context | Padded tokens/update | Peak LR | H200 real residues/s | H200 memory |
+| Size | Reference batch | Packed BF16 | Mixed | Current batch | Packed estimate | Mixed estimate |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `100m` | 114M | 512 | 98,304 | 0.0003 | 398,757 MLM, ~378k five, ~372k eight | 47.5 GiB allocated, MLM only |
-| `400m` | 404M | 768 | 30,720 | 0.0003 | 125,377 five | 44.6 GiB reserved |
-| `600m` | 631M | 1,024 | 24,576 | 0.0003 | 83,633 five | 47.6 GiB reserved |
-| `1b` | 1.02B | 1,024 | 15,360 | 0.0001 | 55,950 five | 46.3 GiB reserved |
+| `100m` | 98,304 | 411,640 | 450,155 | 98,304 | 411,640 | 450,155 |
+| `400m` | 30,720 | 126,805 | 142,782 | 46,080 | 138,978 | 156,489 |
+| `600m` | 24,576 | 79,413 | 93,028 | 36,864 | 87,910 | 102,982 |
+| `1b` | 15,360 | 44,583 | 51,984 | 23,040 | 52,118 | 61,373 |
 
-The [114M MLM measurement](https://huggingface.co/MichelNivard/RichPLM-H200-speed/blob/cda17d458d22b9d7b7c65e863494bde15fc7c7c1/README.md) is a short UniRef30 benchmark. The two approximate joint rates are snapshots from the 5M UniRef90 comparison. The [400M and 600M trials](https://huggingface.co/jobs/MichelNivard/6b243893ecc075d8acba01d7) and [1B retry](https://huggingface.co/jobs/MichelNivard/6b24405fde28a6911da15472) are completed five-loss subtrials from the earlier size sweep on one H200. Job logs may require owner access. The 1B trial had non-finite gradients at 0.0003. The lower rate completed the short test.
+- **100M.** The [1M Speedrun results](https://github.com/MichelNivard/RichPLM-Speedrun-HF/blob/1fa435bee3e5d5d813a633953492923453c23231/results.csv) cover 282,385,238 residues in 686.001 trainer seconds for `muon-nodrop` and 627.306 for `engram-groups-mixed`. The packed run is a proxy. It used Muon at 0.006 and lacked the engram and grouped AdamW rates.
+- **400M to 1B.** The [December 24 H200 trials](https://huggingface.co/MichelNivard/RichPLM-Speedrun-8-H200-calibration-dec24) used the engram and Muon. The archive and job logs may require owner access. The reference packed rates for 400M and 1B come from dividing the mixed rates by the reported speed ratios of 1.126 and 1.166. The 600M packed rate was measured directly. See the [400M](https://huggingface.co/jobs/MichelNivard/6b2d5c401ba84414f28f85ee) and [600M](https://huggingface.co/jobs/MichelNivard/6b2d5dcfb24e6835cb64e75c) reference runs.
+- **Larger batches.** Selective FP8 throughput increased by 9.6%, 10.7% and 16.9% at 400M, 600M and 1B. We apply those rounded ratios to the reference rates, except for mixed 1B where the tuned AdamW retest measured 61,373 residues/s directly. The 600M trial preceded its AdamW reduction. The larger-batch BF16 column is an extrapolation. The `native` preview uses packed BF16 as a proxy until calibrated.
 
-For larger models, the forecast uses the measured five-loss speed for MLM and allows 6% more time for eight losses, based on the 5M timing difference. Those two extrapolations remain uncertain. Memory capacity alone cannot establish equal throughput on H100. The H100 calibration replaces these assumptions. The forecast formula is `training hours = real residues / (residues per second × 3,600)`. Job count is `ceil(1.10 × training hours / 46)`.
+For each model, training hours equal real residues divided by throughput and by 3,600. Training jobs equal `ceil(1.10 × training hours / 46)`. Before calibration, a smaller custom batch uses the reference rate, and a larger one uses the current estimate. The full pack supplies the exact residue count. [Calibrate each model](#3-calibrate-all-three-models) with the intended batch and backend to replace the estimates.
 
 For the crop estimate, we sampled 62,670 lengths across 63 of 1,262 shards. Reproduce the selection with Python `random.Random(202603).sample(range(1262), 63)` and row group `random.Random(56987 + shard_id).randrange(n_groups)`. Weight each group's raw and cropped residue sums by its shard's number of row groups. Multiply the ratio of those weighted sums by the release residue total. Estimated retention is 90.74%, 97.53% and 99.59% at 512, 768 and 1,024. The initial rounded estimate includes the small holdout. The completed pack supplies the exact count excluding validation.
 
