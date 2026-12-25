@@ -11,6 +11,40 @@ bash submit.sh plan --speed-factor 0.8
 
 [Run the experiment](#run-the-experiment) · [Hugging Face setup](#set-up-hugging-face-uploads) · [Retry an upload](#verify-or-retry-an-upload) · [Restart a job](#restart-a-job) · [Evaluate and pause](#evaluate-and-pause) · [Measurement details](#where-the-numbers-come-from)
 
+## Learning more from each protein
+
+The eight-loss Speedrun model needed only **5 million proteins** to reach a lower validation loss than the original eight-loss model reached after **15 million** (2.37409 versus 2.38923 nats per masked amino acid). Speedrun finished at **2.20338** after 15 million. All four runs used the same 214,270 masked positions across 5,000 held-out proteins. Lower is better.
+
+![Held-out masked amino-acid loss through 15M proteins. Final losses were 2.45587 for MLM alone, 2.41698 for five losses, 2.38923 for eight losses and 2.20338 for Speedrun with eight losses.](RichPLM-15M-MLM.png)
+
+### How structure and evolution help predict amino acids
+
+Consider two residues far apart in the sequence that sit next to each other in the folded protein. A distance loss teaches the shared encoder about that contact even when neither residue is masked. The [five-loss model](#what-the-three-models-learn) combines masked language modeling (MLM) with two distance losses, local structural environments (3Di) and evolutionary information (CS219). The eight-loss model also predicts backbone torsions, bond angles and side-chain torsions. All these targets train the same encoder. At inference it needs only the amino-acid sequence.
+
+In the three original runs at 15M proteins, adding the first four auxiliary losses reduced held-out MLM loss from **2.45587 to 2.41698**. Adding the three angle losses brought it to **2.38923**. That is a gain in **sample efficiency**. The extra predictions take computation during training, but each protein supplies more information about which amino acids fit its context.
+
+### How Muon affected loss and training time
+
+Inspired by [Keller Jordan’s modded-nanoGPT](https://github.com/KellerJordan/modded-nanogpt), we tested [Muon](https://github.com/KellerJordan/Muon) in [RichPLM-Speedrun-HF](https://github.com/MichelNivard/RichPLM-Speedrun-HF). Muon approximately orthogonalizes the momentum updates for attention and feed-forward weight matrices. AdamW handles the remaining parameters, including embeddings and prediction heads.
+
+The [1M-protein comparisons](https://github.com/MichelNivard/RichPLM-Speedrun-HF/blob/1fa435bee3e5d5d813a633953492923453c23231/results.csv) separate the optimizer change from the rest of the recipe. Each run used eight losses and 3,295 updates on one H200.
+
+| Training recipe | Held-out MLM loss ↓ | Trainer time |
+| --- | ---: | ---: |
+| AdamW, packed attention, 10% dropout | 2.60956 | 747 s |
+| Muon + AdamW, same packing and dropout | 2.53095 | 761 s |
+| Full Speedrun recipe | **2.48426** | **627 s** |
+
+Switching the encoder matrices to Muon improved loss at the same update count and cost 14 extra seconds. The full recipe also tuned learning rates by parameter group, added a lookup table for neighboring amino acids (the engram), disabled dropout and used selective FP8. The full recipe reached a lower loss in **16% less trainer time** than the packed AdamW run.
+
+### How the eight objectives changed
+
+![Original and Speedrun training curves for MLM, CS219, 3Di, three angle losses and two distance losses. All eight were lower for Speedrun over the final million proteins.](RichPLM-15M-eight-losses.png)
+
+Each curve averages **training losses** from logged batches over the preceding million proteins. Speedrun finished lower on all eight. The largest reductions over 14–15M were in global (30.9%) and long-range (29.2%) distance loss. CS219 changed the least (1.9%). The distance percentages refer to squared errors on the log scale.
+
+The original runs used 10% dropout and a 5M schedule followed by a 10M continuation. Speedrun used one 15M schedule and added about 15M engram parameters to the same 16-layer backbone. The runs logged different batches after 5M. Only MLM was measured on the fixed validation panel. These single runs compare complete recipes, so the 15M gap cannot be attributed to Muon alone.
+
 ## One pass of UniRef90
 
 The [release totals](https://huggingface.co/datasets/MichelNivard/RichPLM-UniRef90-2025-03/blob/a33918e2c5dee56f0197655cd7b7d732b14fff78/build/complete.json) cover 138,315,685 verified representatives and 43,599,741,422 residues. Use 5,000 proteins for validation and **138,310,685 training examples per model**. Every training protein appears once. A chain longer than the context contributes one deterministic contiguous crop, selected by its sequence hash. This leaves some residues in long proteins unseen. Each size has its own token budget. Compare the three loss settings **within a size** because context and model capacity both change between stages.
